@@ -1,7 +1,6 @@
 name: Chartink 9:25 AM 3-Step Auto Sniper
 
 on:
-  # Automatically verifies setup the moment you push/commit files (zero manual effort)
   push:
     paths:
       - 'chartink_925_sniper.py'
@@ -51,20 +50,21 @@ jobs:
           python-version: '3.11'
           cache: 'pip'
 
-      - name: Install dependencies
-        run: pip install -r requirements.txt
+      - name: Install dependencies & Chromium browser
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install chromium
 
       - name: Run 9:25 AM 3-Step Sniper
         env:
           CHARTINK_URL: ${{ secrets.CHARTINK_URL }}
-          CHARTINK_SCAN_CLAUSE: ${{ secrets.CHARTINK_SCAN_CLAUSE }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
         run: |
           if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
             MODE="${{ github.event.inputs.mode }}"
-          elif [ "${{ github.event_name }}" == "push" ]; then
+          elif [ "${{ github.event.name }}" == "push" ]; then
             MODE="check"
           elif [ "${{ github.event.schedule }}" == "55 3 * * 1-5" ]; then
             MODE="morning925"
