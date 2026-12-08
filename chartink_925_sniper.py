@@ -6,17 +6,15 @@ import os
 import re
 import sys
 from datetime import datetime, timedelta, timezone
-from bs4 import BeautifulSoup
 import pandas as pd
 import requests
 import yfinance as yf
+from playwright.sync_api import sync_playwright
 
 # ==============================================================================
-# CONFIGURATION — 9:25 AM CHARTINK 3-STEP SNIPER (ZERO MANUAL EFFORT)
+# CONFIGURATION — 9:25 AM CHARTINK 3-STEP SNIPER (PLAYWRIGHT AUTO-SCRAPER)
 # ==============================================================================
 IST = timezone(timedelta(hours=5, minutes=30))
-CHARTINK_BASE_URL = "https://chartink.com/screener/"
-CHARTINK_PROCESS_URL = "https://chartink.com/screener/process"
 UPSTOX_QUOTE_URL = "https://api.upstox.com/v2/market-quote/quotes"
 NSE_EQUITY_URLS = [
     "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv",
@@ -48,7 +46,6 @@ MAX_INTRADAY_GAIN_PCT = 14.0     # Avoid chasing locked/exhausted moves
 MIN_INTRADAY_CLV = 0.75          # Must hold in top 25% of day's range (no fading)
 
 MAX_ALERTS_PER_DAY = 3           # Max live alerts per day across Step 2A + 2B
-BATCH_SIZE = 80
 
 ALERTS_HEADERS = [
     "date", "time_ist", "stage", "symbol", "prev_close", "day_open",
@@ -119,74 +116,156 @@ def is_etf_symbol(sym: str) -> bool:
     return any(s.endswith(sfx) or s.startswith(sfx) for sfx in ETF_SUFFIXES)
 
 
+def _extract_symbols_from_json(obj, found: list[str]):
+    """Recursively extracts any 'nsecode' or 'symbol' fields from intercepted JSON."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k.lower() in ("nsecode", "nse_code", "symbol") and isinstance(v, str):
+                code = v.strip().upper()
+                if re.fullmatch(r"[A-Z0-9&-]{2,20}", code):
+                    found.append(code)
+            else:
+                _extract_symbols_from_json(v, found)
+    elif isinstance(obj, list):
+        for item in obj:
+            _extract_symbols_from_json(item, found)
+
+
 def fetch_chartink_symbols() -> list[str]:
     """
-    Fetches live scan results directly from Chartink without manual input.
-    Supports either:
-      1) CHARTINK_SCAN_CLAUSE (raw scan clause string)
-      2) CHARTINK_URL (full Chartink screener link, auto-extracts scan_clause)
+    Opens CHARTINK_URL in headless Chromium (Playwright) — NO scan_clause needed!
+    Works with Chartink's updated SPA frontend by capturing both network JSON
+    responses and the rendered DOM table across all pagination pages.
     """
-    scan_clause = os.getenv("CHARTINK_SCAN_CLAUSE", "").strip()
-    scan_url = os.getenv("CHARTINK_URL", "").strip() or CHARTINK_BASE_URL
-
-    if not scan_clause and scan_url == CHARTINK_BASE_URL:
+    scan_url = os.getenv("CHARTINK_URL", "").strip()
+    if not scan_url:
         raise RuntimeError(
-            "Missing Chartink config: set either CHARTINK_URL or CHARTINK_SCAN_CLAUSE in GitHub Secrets."
+            "Missing CHARTINK_URL secret. Add your Chartink screener link to GitHub Secrets."
         )
 
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-        ),
-        "Accept": "application/json, text/javascript, */*; q=0.01",
-        "X-Requested-With": "XMLHttpRequest",
-        "Referer": scan_url,
-    }
+    intercepted_codes: list[str] = []
+    dom_codes: list[str] = []
 
-    with requests.Session() as session:
-        page = session.get(scan_url, headers=headers, timeout=25)
-        page.raise_for_status()
-        soup = BeautifulSoup(page.text, "html.parser")
-
-        csrf_tag = soup.find("meta", {"name": "csrf-token"})
-        if not csrf_tag or not csrf_tag.get("content"):
-            raise RuntimeError("Could not extract CSRF token from Chartink page.")
-        headers["x-csrf-token"] = csrf_tag["content"]
-
-        # If CHARTINK_SCAN_CLAUSE wasn't explicitly set, extract it from the screener page HTML
-        if not scan_clause:
-            # Look for scan_clause in embedded JSON/attributes on the screener page
-            m = re.search(r'"scan_clause"\s*:\s*"([^"]+)"', page.text)
-            if not m:
-                m = re.search(r'scan_clause\s*=\s*["\']([^"\']+)["\']', page.text)
-            if m:
-                scan_clause = m.group(1).encode("utf-8").decode("unicode_escape")
-            else:
-                raise RuntimeError(
-                    "Could not auto-extract scan_clause from CHARTINK_URL. "
-                    "Please set CHARTINK_SCAN_CLAUSE in GitHub Secrets."
-                )
-
-        resp = session.post(
-            CHARTINK_PROCESS_URL,
-            headers=headers,
-            data={"scan_clause": scan_clause},
-            timeout=25,
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage"],
         )
-        resp.raise_for_status()
-        payload = resp.json()
+        context = browser.new_context(
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            ),
+            viewport={"width": 1366, "height": 900},
+        )
+        page = context.new_page()
 
-    rows = payload.get("data", [])
+        def handle_response(response):
+            try:
+                if response.request.resource_type in ("xhr", "fetch"):
+                    ct = response.headers.get("content-type", "")
+                    if "json" in ct or "process" in response.url or "screener" in response.url:
+                        data = response.json()
+                        _extract_symbols_from_json(data, intercepted_codes)
+            except Exception:
+                pass
+
+        page.on("response", handle_response)
+        page.goto(scan_url, wait_until="domcontentloaded", timeout=45_000)
+
+        # Wait for Chartink's JS scan to populate table rows
+        try:
+            page.wait_for_selector("table tbody tr", timeout=20_000)
+        except Exception:
+            pass
+        page.wait_for_timeout(3_000)
+
+        # Try expanding rows-per-page dropdown to 100/All if available
+        try:
+            selects = page.locator("select")
+            for idx in range(selects.count()):
+                sel = selects.nth(idx)
+                opts = sel.locator("option").all_inner_texts()
+                for target in ("100", "200", "500", "All"):
+                    if target in [o.strip() for o in opts]:
+                        sel.select_option(label=target)
+                        page.wait_for_timeout(1_500)
+                        break
+        except Exception:
+            pass
+
+        # Scrape all table pages (up to 15 pages) in case results span multiple pages
+        for _ in range(15):
+            page_syms = page.evaluate(
+                """() => {
+                    const out = [];
+                    const rows = document.querySelectorAll('table tbody tr');
+                    for (const tr of rows) {
+                        const links = tr.querySelectorAll('a[href]');
+                        let foundInRow = false;
+                        for (const a of links) {
+                            const href = a.getAttribute('href') || '';
+                            const mParam = href.match(/[?&]symbol=([A-Z0-9&-]+)/i);
+                            if (mParam) {
+                                out.push(mParam[1].toUpperCase());
+                                foundInRow = true;
+                                break;
+                            }
+                            const txt = (a.innerText || '').trim().toUpperCase();
+                            if (/^[A-Z0-9&-]{2,20}$/.test(txt) && !txt.includes(' ')) {
+                                out.push(txt);
+                                foundInRow = true;
+                                break;
+                            }
+                        }
+                        if (foundInRow) continue;
+
+                        const cells = Array.from(tr.querySelectorAll('td')).map(td => (td.innerText || '').trim());
+                        for (const c of cells) {
+                            if (/^[A-Z][A-Z0-9&-]{1,19}$/.test(c)) {
+                                out.push(c);
+                                break;
+                            }
+                        }
+                    }
+                    return out;
+                }"""
+            )
+            before_len = len(dom_codes)
+            for s in page_syms:
+                if s not in dom_codes:
+                    dom_codes.append(s)
+
+            next_btn = page.locator(
+                "button:has-text('Next'):not([disabled]), a:has-text('Next'):not(.disabled), li.next:not(.disabled) a"
+            ).first
+            try:
+                if next_btn.count() > 0 and next_btn.is_visible() and next_btn.is_enabled():
+                    next_btn.click()
+                    page.wait_for_timeout(1_200)
+                    if len(dom_codes) == before_len:
+                        break
+                else:
+                    break
+            except Exception:
+                break
+
+        browser.close()
+
+    raw_list = intercepted_codes if len(intercepted_codes) >= len(dom_codes) else dom_codes
+
     symbols = []
     seen = set()
-    for row in rows:
-        code = str(row.get("nsecode", "")).strip().upper()
-        if code and code not in seen and not is_etf_symbol(code):
-            seen.add(code)
-            symbols.append(code)
+    for code in raw_list:
+        c = code.strip().upper()
+        if c and c not in seen and not is_etf_symbol(c):
+            seen.add(c)
+            symbols.append(c)
 
-    print(f"Fetched {len(symbols)} equity symbols directly from Chartink.")
+    print(
+        f"Chartink Playwright fetch complete: {len(symbols)} equity symbols "
+        f"(JSON hits={len(set(intercepted_codes))}, DOM hits={len(set(dom_codes))})."
+    )
     return symbols
 
 
@@ -319,7 +398,6 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
             if len(df1) < 21 or df5.empty:
                 continue
 
-            # Exclude today's partial daily bar if already present in 1d download
             last_bar_date = df1.index[-1].strftime("%Y-%m-%d")
             hist_df = df1.iloc[:-1] if last_bar_date == today_str else df1
             if len(hist_df) < 20:
@@ -402,7 +480,6 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
 
     append_csv_rows(UNIVERSE_LOG_CSV, UNIVERSE_HEADERS, universe_rows)
 
-    # Sort Step 2A hits by opening 10m volume velocity
     step2a_hits.sort(key=lambda x: x["vol10m_ratio"], reverse=True)
     selected_2a = step2a_hits[:MAX_ALERTS_PER_DAY]
 
@@ -468,7 +545,6 @@ def run_step2b_intraday():
     today_str = now.strftime("%Y-%m-%d")
     time_str = now.strftime("%H:%M:%S")
 
-    # Self-healing: if 9:25 AM cron was delayed by GitHub, initialize Step 1 + 2A automatically now!
     state = load_today_state()
     if state is None:
         print(f"[{time_str}] Today's 9:25 AM watchlist not initialized yet. Running Step 1 + 2A automatically...")
@@ -527,7 +603,6 @@ def run_step2b_intraday():
             candle_15m_vel = round(candle_15m_vol / meta["avg_vol_20d"], 2)
             day_vol_mult = round(day_vol / meta["avg_vol_20d"], 2)
 
-            # Step 2B Trigger: Breaks 9:25 AM High + Live 15m Velocity >= 0.50x (or Day Vol >= 1.5x) + CLV >= 0.75
             if (
                 live_price > meta["high_925"]
                 and MIN_INTRADAY_GAIN_PCT <= gain_pct <= MAX_INTRADAY_GAIN_PCT
@@ -564,7 +639,7 @@ def run_step2b_intraday():
 
     alert_rows = []
     lines = [f"🚀 *STEP 2B: 9:25 AM WATCHLIST BREAKOUT ({now.strftime('%I:%M %p IST')})*"]
-    lines.append(f"_Delayed Ignition From Morning Chartink List (e.g. TPLPLASTEH pattern):_\n")
+    lines.append(f"_Delayed Ignition From Morning Chartink List:_\n")
     for idx, s in enumerate(selected, 1):
         lines.append(
             f"{idx}. *{s['symbol']}* — ₹{s['alert_price']} (*+{s['gain_pct']}%*) | CLV: {s['intraday_clv']}\n"
@@ -706,21 +781,21 @@ def run_step3_audit():
 
 
 def run_health_check():
-    """Runs automatically on git push so you know the workflow & secrets are wired properly."""
+    """Runs automatically on git push so you know Playwright + CHARTINK_URL + Telegram work."""
     now = now_ist()
-    has_clause = bool(os.getenv("CHARTINK_SCAN_CLAUSE", "").strip() or os.getenv("CHARTINK_URL", "").strip())
+    scan_url = os.getenv("CHARTINK_URL", "").strip()
     has_tg = bool(os.getenv("TELEGRAM_BOT_TOKEN", "").strip() and os.getenv("TELEGRAM_CHAT_ID", "").strip())
-    print(f"[{now.isoformat()}] Auto-Deploy Health Check:")
-    print(f"  - Chartink Config Present : {has_clause}")
-    print(f"  - Telegram Secrets Present: {has_tg}")
-    if has_clause:
+    print(f"[{now.isoformat()}] Auto-Deploy Health Check (Playwright Mode):")
+    print(f"  - CHARTINK_URL Secret Present: {bool(scan_url)}")
+    print(f"  - Telegram Secrets Present   : {has_tg}")
+    if scan_url:
         try:
             syms = fetch_chartink_symbols()
-            print(f"  - Live Chartink Connection OK ({len(syms)} symbols returned right now)")
+            print(f"  - Live Chartink Playwright Scrape OK ({len(syms)} symbols): {syms[:10]}")
         except Exception as e:
-            print(f"  - Chartink Connection Warning: {e}")
+            print(f"  - Chartink Scrape Warning: {e}")
     else:
-        print("  - Action needed: Add CHARTINK_URL (or CHARTINK_SCAN_CLAUSE) to GitHub Secrets.")
+        print("  - Action needed: Add CHARTINK_URL to GitHub Secrets.")
 
 
 if __name__ == "__main__":
