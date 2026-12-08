@@ -1,0 +1,85 @@
+name: Chartink 9:25 AM 3-Step Auto Sniper
+
+on:
+  # Automatically verifies setup the moment you push/commit files (zero manual effort)
+  push:
+    paths:
+      - 'chartink_925_sniper.py'
+      - '.github/workflows/chartink_925_sniper.yml'
+
+  schedule:
+    # STEP 1 + STEP 2A: 9:25 AM IST sharp (03:55 UTC, Mon-Fri)
+    - cron: '55 3 * * 1-5'
+
+    # STEP 2B: Every 15 mins from 9:37 AM to 2:52 PM IST (off-peak mins avoid GitHub queue delays)
+    - cron: '7,22,37,52 4-8 * * 1-5'
+    - cron: '7,22,37,52 9 * * 1-5'
+
+    # STEP 3: EOD Backend P&L Audit at 3:47 PM IST (10:17 UTC, Mon-Fri)
+    - cron: '17 10 * * 1-5'
+
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Manual override (morning925, intraday, audit, or check)'
+        required: true
+        default: 'check'
+        type: choice
+        options:
+          - check
+          - morning925
+          - intraday
+          - audit
+
+permissions:
+  contents: write
+
+concurrency:
+  group: chartink-925-sniper
+  cancel-in-progress: false
+
+jobs:
+  sniper:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run 9:25 AM 3-Step Sniper
+        env:
+          CHARTINK_URL: ${{ secrets.CHARTINK_URL }}
+          CHARTINK_SCAN_CLAUSE: ${{ secrets.CHARTINK_SCAN_CLAUSE }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            MODE="${{ github.event.inputs.mode }}"
+          elif [ "${{ github.event_name }}" == "push" ]; then
+            MODE="check"
+          elif [ "${{ github.event.schedule }}" == "55 3 * * 1-5" ]; then
+            MODE="morning925"
+          elif [ "${{ github.event.schedule }}" == "17 10 * * 1-5" ]; then
+            MODE="audit"
+          else
+            MODE="intraday"
+          fi
+          echo "Running in mode: $MODE"
+          python chartink_925_sniper.py --mode $MODE
+
+      - name: Commit frozen watchlist & backend records
+        if: github.event_name != 'push' && github.event.inputs.mode != 'check'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add morning_925_watchlist.json records/ || true
+          git diff --staged --quiet || (git commit -m "Auto-update 9:25 AM watchlist & records" && git push)
