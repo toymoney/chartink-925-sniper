@@ -1,4 +1,4 @@
-name: Chartink 9:20 AM Single Auto Flow
+name: CHARTINK 925 BLASTER
 
 on:
   push:
@@ -9,24 +9,22 @@ on:
   schedule:
     # 9:20 AM IST opening capture + instant check (03:50 UTC, Mon-Fri)
     - cron: '50 3 * * 1-5'
-    # Every 15 mins from 9:37 AM to 2:52 PM IST (Mon-Fri)
-    - cron: '7,22,37,52 4-8 * * 1-5'
-    - cron: '7,22,37,52 9 * * 1-5'
+    # Periodic check every 15 mins from 9:37 AM to 3:22 PM IST (Mon-Fri)
+    - cron: '7,22,37,52 4-9 * * 1-5'
     # 3:47 PM IST EOD backend P&L audit (10:17 UTC, Mon-Fri)
     - cron: '17 10 * * 1-5'
 
-  # Single-click manual run: no mode dropdown to pick—just click Run workflow!
   workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: chartink-925-sniper
+  group: chartink-925-blaster
   cancel-in-progress: false
 
 jobs:
-  sniper:
+  blaster:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repo
@@ -43,11 +41,12 @@ jobs:
           pip install -r requirements.txt
           python -m playwright install chromium
 
-      - name: Run Single End-to-End Flow
+      - name: Run CHARTINK 925 BLASTER
         env:
           CHARTINK_URL: ${{ secrets.CHARTINK_URL }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_MENTION: ${{ secrets.TELEGRAM_MENTION }}
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
         run: |
           if [ "${{ github.event_name }}" == "push" ]; then
@@ -62,4 +61,4 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add morning_925_watchlist.json records/ || true
-          git diff --staged --quiet || (git commit -m "Auto-update watchlist & records" && git push)
+          git diff --staged --quiet || (git commit -m "Auto-update CHARTINK 925 BLASTER records" && git push)
