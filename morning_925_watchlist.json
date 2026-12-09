@@ -46,7 +46,8 @@
       "avg20d_cr": 10.7,
       "vol10m_ratio": 0.33,
       "alerted_today": true,
-      "alerted_stage": "STEP2A_920AM"
+      "alerted_stage": "STEP2A_920AM",
+      "stop_notified": true
     },
     {
       "symbol": "LIBERTSHOE",
@@ -76,7 +77,8 @@
       "avg20d_cr": 0.98,
       "vol10m_ratio": 0.7,
       "alerted_today": true,
-      "alerted_stage": "STEP2A_920AM"
+      "alerted_stage": "STEP2A_920AM",
+      "hit_5pct_notified": true
     },
     {
       "symbol": "STALLION",
