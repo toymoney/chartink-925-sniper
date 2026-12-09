@@ -7,8 +7,8 @@ on:
       - '.github/workflows/chartink_925_sniper.yml'
 
   schedule:
-    # 9:20 AM IST opening capture + instant check (03:50 UTC, Mon-Fri)
-    - cron: '50 3 * * 1-5'
+    # 9:25 AM IST opening capture + instant check (03:55 UTC, Mon-Fri)
+    - cron: '55 3 * * 1-5'
     # Periodic check every 15 mins from 9:37 AM to 3:22 PM IST (Mon-Fri)
     - cron: '7,22,37,52 4-9 * * 1-5'
     # 3:47 PM IST EOD backend P&L audit (10:17 UTC, Mon-Fri)
