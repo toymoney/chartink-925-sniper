@@ -34,7 +34,7 @@ MIN_PRICE = 20.0                 # Skip sub-₹20 penny stocks
 MAX_OPEN_GAP_PCT = 3.0           # Skip gap-up exhaustion traps (> +3% gap at open)
 
 # Step 2A: Instant 9:25 AM Ignition Filter
-MIN_VOL10M_RATIO_925 = 0.30      # First 10m vol >= 30% of full-day 20D avg vol
+MIN_VOL_OPEN_RATIO = 0.18      # First 10m vol >= 30% of full-day 20D avg vol
 MIN_GAIN_AT_925_PCT = 1.5        # Up at least +1.5% at 9:25 AM
 MAX_GAIN_AT_925_PCT = 12.0       # Avoid chasing stocks already near +20% UC
 
@@ -201,6 +201,7 @@ def fetch_chartink_symbols() -> list[str]:
                     const out = [];
                     const rows = document.querySelectorAll('table tbody tr');
                     for (const tr of rows) {
+                        // 1) Check links pointing to /stocks or symbol=
                         const links = tr.querySelectorAll('a[href]');
                         let foundInRow = false;
                         for (const a of links) {
@@ -220,6 +221,7 @@ def fetch_chartink_symbols() -> list[str]:
                         }
                         if (foundInRow) continue;
 
+                        // 2) Fallback: check individual table cells for clean NSE ticker format
                         const cells = Array.from(tr.querySelectorAll('td')).map(td => (td.innerText || '').trim());
                         for (const c of cells) {
                             if (/^[A-Z][A-Z0-9&-]{1,19}$/.test(c)) {
@@ -236,6 +238,7 @@ def fetch_chartink_symbols() -> list[str]:
                 if s not in dom_codes:
                     dom_codes.append(s)
 
+            # Click "Next" pagination button if enabled
             next_btn = page.locator(
                 "button:has-text('Next'):not([disabled]), a:has-text('Next'):not(.disabled), li.next:not(.disabled) a"
             ).first
@@ -252,6 +255,7 @@ def fetch_chartink_symbols() -> list[str]:
 
         browser.close()
 
+    # Prefer full intercepted JSON list if larger, otherwise use paginated DOM list
     raw_list = intercepted_codes if len(intercepted_codes) >= len(dom_codes) else dom_codes
 
     symbols = []
@@ -461,7 +465,7 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
 
             # Step 2A: Instant 9:25 AM Ignition Check
             if (
-                vol10m_ratio >= MIN_VOL10M_RATIO_925
+                vol10m_ratio >= MIN_VOL_OPEN_RATIO
                 and MIN_GAIN_AT_925_PCT <= gain_at_925 <= MAX_GAIN_AT_925_PCT
                 and clv_925 >= 0.70
             ):
@@ -487,7 +491,7 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
     for s in frozen_stocks:
         if s["symbol"] in alerted_syms:
             s["alerted_today"] = True
-            s["alerted_stage"] = "STEP2A_925AM"
+            s["alerted_stage"] = "STEP2A_920AM"
 
     state = {
         "date": today_str,
@@ -499,7 +503,7 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
 
     if selected_2a:
         alert_rows = []
-        lines = [f"⚡ *STEP 2A: 9:25 AM IGNITION ALERT ({now.strftime('%I:%M %p IST')})*"]
+        lines = [f"⚡ *STEP 2A: 9:20 AM IGNITION ALERT ({now.strftime('%I:%M %p IST')})*"]
         lines.append(f"_Locked {len(frozen_stocks)} small/mid-caps from Chartink | Instant 10m Velocity Hits:_\n")
         for idx, s in enumerate(selected_2a, 1):
             lines.append(
@@ -510,7 +514,7 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
             alert_rows.append({
                 "date": today_str,
                 "time_ist": time_str,
-                "stage": "STEP2A_925AM",
+                "stage": "STEP2A_920AM",
                 "symbol": s["symbol"],
                 "prev_close": s["prev_close"],
                 "day_open": s["day_open"],
@@ -798,12 +802,35 @@ def run_health_check():
         print("  - Action needed: Add CHARTINK_URL to GitHub Secrets.")
 
 
+
+
+def run_auto_by_ist():
+    """
+    Single-command entry point: checks current IST time and runs the exact right phase
+    automatically—zero manual mode picking needed.
+    """
+    now = now_ist()
+    mins_since_midnight = now.hour * 60 + now.minute
+
+    # Before 9:32 AM IST -> Opening capture + Step 2A instant ignition check
+    if mins_since_midnight < 9 * 60 + 32:
+        run_step1_and_step2a()
+    # After 3:30 PM IST -> EOD backend audit & P&L verification
+    elif mins_since_midnight >= 15 * 60 + 30:
+        run_step3_audit()
+    # During market hours (9:32 AM - 3:30 PM IST) -> Step 2B intraday monitor (self-healing)
+    else:
+        run_step2b_intraday()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=["morning925", "intraday", "audit", "check"], required=True)
+    parser.add_argument("--mode", choices=["auto", "morning925", "intraday", "audit", "check"], default="auto")
     args = parser.parse_args()
 
-    if args.mode == "morning925":
+    if args.mode == "auto":
+        run_auto_by_ist()
+    elif args.mode == "morning925":
         run_step1_and_step2a()
     elif args.mode == "intraday":
         run_step2b_intraday()
