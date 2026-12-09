@@ -414,12 +414,13 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
 
             avg20d_cr = round((avg_vol_20d * prev_close) / 1e7, 2)
 
-            bars_10m = df5.iloc[:2]
-            day_open = float(bars_10m["Open"].iloc[0])
-            price_925 = float(bars_10m["Close"].iloc[-1])
-            high_925 = float(bars_10m["High"].max())
-            low_925 = float(bars_10m["Low"].min())
-            vol_10m = float(bars_10m["Volume"].sum())
+            # First 3 five-minute bars = 9:15-9:30 AM opening window (9:25 AM candle close)
+            bars_925 = df5.iloc[:3]
+            day_open = float(bars_925["Open"].iloc[0])
+            price_925 = float(bars_925["Close"].iloc[-1])
+            high_925 = float(bars_925["High"].max())
+            low_925 = float(bars_925["Low"].min())
+            vol_10m = float(bars_925["Volume"].sum())
 
             open_gap_pct = round(((day_open - prev_close) / prev_close) * 100, 2)
             gain_at_925 = round(((price_925 - prev_close) / prev_close) * 100, 2)
@@ -460,6 +461,7 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
                 "alerted_today": False,
                 "alerted_stage": "",
                 "alert_price": 0.0,
+                "alert_time": "",
                 "hit_5pct_notified": False,
             }
 
@@ -490,7 +492,7 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
     for s in frozen_stocks:
         if s["symbol"] in alerted_map:
             s["alerted_today"] = True
-            s["alerted_stage"] = "STEP2A_920AM"
+            s["alerted_stage"] = "STEP2A_925AM"
             s["alert_price"] = alerted_map[s["symbol"]]
 
     state = {
@@ -503,7 +505,7 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
 
     if selected_2a:
         alert_rows = []
-        lines = [f"⚡ *CHARTINK 925 BLASTER — 9:20 AM IGNITION ({now.strftime('%I:%M %p IST')})*"]
+        lines = [f"⚡ *CHARTINK 925 BLASTER — 9:25 AM IGNITION ({now.strftime('%I:%M %p IST')})*"]
         lines.append(f"_Locked {len(frozen_stocks)} small/mid-caps | Tracking all day for +5% targets:_\n")
         for idx, s in enumerate(selected_2a, 1):
             t5 = round(s["alert_price"] * (1 + TARGET_MILESTONE_PCT / 100.0), 2)
@@ -515,7 +517,7 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
             alert_rows.append({
                 "date": today_str,
                 "time_ist": time_str,
-                "stage": "STEP2A_920AM",
+                "stage": "STEP2A_925AM",
                 "symbol": s["symbol"],
                 "prev_close": s["prev_close"],
                 "day_open": s["day_open"],
@@ -605,13 +607,28 @@ def run_step2b_intraday():
             if live_price <= 0 or meta["avg_vol_20d"] <= 0:
                 continue
 
-            # 1) Track GIVEN alerts ONLY for Target (+5%) or Stop/Invalidation (-2.5%)
+            # 1) Track GIVEN alerts ONLY for Target (+5%) or Stop/Invalidation (-2.5%) AFTER alert_time
             if meta.get("alerted_today"):
                 entry_px = float(meta.get("alert_price") or meta.get("price_925") or 0)
                 if entry_px > 0:
-                    peak_pct = round(((day_high - entry_px) / entry_px) * 100, 2)
+                    post_df = df
+                    alert_ts_str = meta.get("alert_time", "")
+                    if alert_ts_str:
+                        try:
+                            alert_dt_ist = datetime.strptime(alert_ts_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)
+                            idx_ist = df.index.tz_convert(IST) if df.index.tzinfo else df.index.tz_localize("UTC").tz_convert(IST)
+                            mask = idx_ist >= alert_dt_ist
+                            if mask.any():
+                                post_df = df.loc[mask]
+                        except Exception:
+                            post_df = df
+
+                    post_high = max(float(post_df["High"].max()), live_price)
+                    post_low = min(float(post_df["Low"].min()), live_price)
+
+                    peak_pct = round(((post_high - entry_px) / entry_px) * 100, 2)
                     live_pct = round(((live_price - entry_px) / entry_px) * 100, 2)
-                    low_pct = round(((day_low - entry_px) / entry_px) * 100, 2)
+                    low_pct = round(((post_low - entry_px) / entry_px) * 100, 2)
 
                     if not meta.get("hit_5pct_notified") and (peak_pct >= TARGET_MILESTONE_PCT or live_pct >= TARGET_MILESTONE_PCT):
                         meta["hit_5pct_notified"] = True
@@ -866,7 +883,7 @@ def run_auto_by_ist():
     now = now_ist()
     mins_since_midnight = now.hour * 60 + now.minute
 
-    if mins_since_midnight < 9 * 60 + 32:
+    if mins_since_midnight < 9 * 60 + 35:
         run_step1_and_step2a()
     elif mins_since_midnight >= 15 * 60 + 30:
         run_step3_audit()
