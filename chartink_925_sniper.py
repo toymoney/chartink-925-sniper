@@ -44,17 +44,30 @@ SUDDEN_BLAST_15M_VEL = 0.65      # Sudden 15m volume burst >= 0.65x full-day 20D
 SUDDEN_BLAST_MIN_GAIN = 3.5      # At least +3.5% from prev close
 SUDDEN_BLAST_MAX_GAIN = 13.0     # Not already near circuit / exhausted
 MIN_INTRADAY_CLV = 0.75          # Must hold in top 25% of day's range (no fading)
-NEW_BREAKOUT_CUTOFF_HOUR = 14    # No new breakout alerts after 2:00 PM IST (avoids flat late-day entries like KABRAEXTRU)
+NEW_BREAKOUT_CUTOFF_HOUR = 14    # No new breakout alerts after 2:30 PM IST
+NEW_BREAKOUT_CUTOFF_MINUTE = 30
+
+# Chartink Backtest 9:25 AM Polling Window (starts at 9:27 AM IST, checks every 1 minute)
+# Fetches ONLY the exact "DD-MM-YYYY 9:25 am" timestamp from Chartink's Backtest section.
+# Falls back to live table only if backtest hasn't populated by 9:35 AM IST.
+BACKTEST_POLL_START_HOUR = 9
+BACKTEST_POLL_START_MINUTE = 27
+BACKTEST_POLL_START_SECOND = 0
+BACKTEST_POLL_INTERVAL_SEC = 60  # Poll Chartink backtest every 1 minute
+BACKTEST_POLL_DEADLINE_HOUR = 9
+BACKTEST_POLL_DEADLINE_MINUTE = 35
+TARGET_BACKTEST_HOUR = 9
+TARGET_BACKTEST_MINUTE = 25
 
 # Target & Stop-Loss Tracking (Strictly POST-ALERT live price tracking)
 TARGET_MILESTONE_PCT = 5.0       # +5.0% from exact live alert_price
 STOP_INVALIDATION_PCT = -2.5     # -2.5% from exact live alert_price
 MAX_ALERTS_PER_DAY = 5           # Cap total live buy alerts per day
 
-# Live Loop Settings (Stays running continuously until 3:15 PM IST)
+# Live Loop Settings (Starts ~9:12 AM, waits for 9:25 AM, runs until 3:05 PM IST -> safe under GitHub's 6h limit)
 POLL_INTERVAL_SECONDS = 120      # Check live prices every 2 minutes
 LIVE_LOOP_END_HOUR = 15
-LIVE_LOOP_END_MINUTE = 15        # Stop live loop at 3:15 PM IST (within GitHub's 6h limit)
+LIVE_LOOP_END_MINUTE = 5         # Stop live loop at 3:05 PM IST (5h 53m max runtime)
 
 ALERTS_HEADERS = [
     "date", "time_ist", "stage", "symbol", "prev_close", "day_open",
@@ -294,6 +307,291 @@ def fetch_chartink_symbols() -> list[str]:
         flush=True,
     )
     return symbols
+
+
+
+
+def _parse_chartink_timestamp(ts) -> datetime | None:
+    """Converts Chartink backtest timestamp (epoch ms/s or string) into IST datetime."""
+    if ts is None:
+        return None
+    if isinstance(ts, (int, float)):
+        val = float(ts)
+        if val > 1e12:
+            val /= 1000.0
+        try:
+            # Chartink epoch timestamps can be UTC; convert to IST
+            return datetime.fromtimestamp(val, tz=timezone.utc).astimezone(IST)
+        except Exception:
+            return None
+    if isinstance(ts, str):
+        s = ts.strip().lower()
+        for fmt in (
+            "%d-%m-%Y %I:%M %p",
+            "%d-%m-%Y %H:%M",
+            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%d %H:%M",
+            "%d/%m/%Y %I:%M %p",
+            "%d/%m/%Y %H:%M",
+        ):
+            try:
+                return datetime.strptime(s, fmt).replace(tzinfo=IST)
+            except Exception:
+                continue
+    return None
+
+
+def _extract_tickers_from_backtest_bucket(bucket) -> list[str]:
+    """
+    Extracts clean NSE equity tickers from a single Chartink backtest bucket.
+    Handles ["SYM1", 123.4, "SYM2", 56.7], ["SYM1", "SYM2"], or [{"nsecode": "SYM1"}].
+    """
+    out = []
+    if isinstance(bucket, list):
+        for item in bucket:
+            if isinstance(item, str):
+                code = item.strip().upper()
+                if re.fullmatch(r"[A-Z][A-Z0-9&-]{1,19}", code) and not is_etf_symbol(code):
+                    out.append(code)
+            elif isinstance(item, dict):
+                for k in ("nsecode", "nse_code", "symbol", "stock"):
+                    v = item.get(k)
+                    if isinstance(v, str):
+                        code = v.strip().upper()
+                        if re.fullmatch(r"[A-Z][A-Z0-9&-]{1,19}", code) and not is_etf_symbol(code):
+                            out.append(code)
+                        break
+    return out
+
+
+def _find_925_in_backtest_json(payload, target_date_str: str, allow_latest_925: bool = False) -> tuple[str | None, list[str]]:
+    """
+    Parses Chartink /backtest/process JSON payload to find symbols for exact 9:25 AM IST.
+    Returns (matched_timestamp_label, symbols_list).
+    """
+    if not isinstance(payload, dict):
+        return None, []
+
+    # Format A: Classic & modern Chartink backtest JSON -> metaData[0].tradeTimes + aggregatedStockList
+    meta_list = payload.get("metaData") or payload.get("metadata")
+    agg_list = payload.get("aggregatedStockList") or payload.get("aggregated_stock_list")
+
+    if isinstance(meta_list, list) and meta_list and isinstance(agg_list, list):
+        trade_times = meta_list[0].get("tradeTimes") if isinstance(meta_list[0], dict) else None
+        if isinstance(trade_times, list) and len(trade_times) == len(agg_list):
+            latest_925_match = (None, [])
+            for ts, bucket in zip(trade_times, agg_list):
+                dt = _parse_chartink_timestamp(ts)
+                if dt is None:
+                    continue
+                if dt.hour == TARGET_BACKTEST_HOUR and dt.minute == TARGET_BACKTEST_MINUTE:
+                    syms = _extract_tickers_from_backtest_bucket(bucket)
+                    label = dt.strftime("%d-%m-%Y %I:%M %p IST")
+                    if dt.strftime("%Y-%m-%d") == target_date_str:
+                        return label, list(dict.fromkeys(syms))
+                    if allow_latest_925 and syms:
+                        latest_925_match = (label, list(dict.fromkeys(syms)))
+            if allow_latest_925 and latest_925_match[0]:
+                return latest_925_match
+
+    # Format B: Row-oriented JSON list with date + nsecode/symbol fields
+    rows = payload.get("data")
+    if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+        matched_syms = []
+        matched_label = None
+        for r in rows:
+            dt_val = r.get("date") or r.get("time") or r.get("timestamp")
+            dt = _parse_chartink_timestamp(dt_val)
+            if dt and dt.hour == TARGET_BACKTEST_HOUR and dt.minute == TARGET_BACKTEST_MINUTE:
+                if dt.strftime("%Y-%m-%d") == target_date_str or allow_latest_925:
+                    for k in ("nsecode", "nse_code", "symbol"):
+                        v = r.get(k)
+                        if isinstance(v, str):
+                            c = v.strip().upper()
+                            if re.fullmatch(r"[A-Z][A-Z0-9&-]{1,19}", c) and not is_etf_symbol(c):
+                                matched_syms.append(c)
+                                matched_label = dt.strftime("%d-%m-%Y %I:%M %p IST")
+                            break
+        if matched_syms:
+            return matched_label, list(dict.fromkeys(matched_syms))
+
+    return None, []
+
+
+def fetch_chartink_backtest_925(target_date_str: str | None = None, allow_latest_925: bool = False) -> tuple[str | None, list[str]]:
+    """
+    Opens CHARTINK_URL in Playwright and extracts the EXACT 9:25 AM stock list
+    from Chartink's Backtest section (intercepting /backtest/process JSON first,
+    with DOM table click fallback). Returns (matched_label, symbols).
+    """
+    scan_url = os.getenv("CHARTINK_URL", "").strip()
+    if not scan_url:
+        raise RuntimeError("Missing CHARTINK_URL secret.")
+
+    if not target_date_str:
+        target_date_str = now_ist().strftime("%Y-%m-%d")
+
+    target_ddmmyyyy = datetime.strptime(target_date_str, "%Y-%m-%d").strftime("%d-%m-%Y")
+    target_dom_pattern = f"{target_ddmmyyyy} 9:25 am"
+
+    backtest_payloads = []
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage"],
+        )
+        context = browser.new_context(
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            ),
+            viewport={"width": 1366, "height": 900},
+        )
+        page = context.new_page()
+
+        def handle_response(response):
+            try:
+                if response.request.resource_type in ("xhr", "fetch"):
+                    url_l = response.url.lower()
+                    if "backtest" in url_l or "process" in url_l:
+                        data = response.json()
+                        if isinstance(data, dict) and (
+                            "aggregatedStockList" in data
+                            or "metaData" in data
+                            or "backtest" in url_l
+                        ):
+                            backtest_payloads.append(data)
+            except Exception:
+                pass
+
+        page.on("response", handle_response)
+        page.goto(scan_url, wait_until="domcontentloaded", timeout=45_000)
+
+        # Scroll down so Chartink triggers/loads the Backtest Results section
+        page.wait_for_timeout(4_000)
+        try:
+            page.evaluate("window.scrollTo(0, document.body.scrollHeight * 0.65)")
+            page.wait_for_timeout(3_500)
+        except Exception:
+            pass
+
+        # 1) Check intercepted /backtest/process JSON payloads first (contains 100% of symbols!)
+        for payload in backtest_payloads:
+            label, syms = _find_925_in_backtest_json(payload, target_date_str, allow_latest_925=allow_latest_925)
+            if label and syms:
+                browser.close()
+                print(f"Chartink Backtest JSON hit for [{label}]: {len(syms)} equity symbols.", flush=True)
+                return label, syms
+
+        # 2) DOM Fallback: look for the "DD-MM-YYYY 9:25 am" cell/link in Backtest table & click it
+        dom_syms: list[str] = []
+        matched_dom_label = None
+        try:
+            locator_str = f"text=/{re.escape(target_ddmmyyyy)}\\s+9:25\\s*am/i"
+            cell = page.locator(locator_str).first
+            if cell.count() == 0 and allow_latest_925:
+                cell = page.locator("text=/\\d{2}-\\d{2}-\\d{4}\\s+9:25\\s*am/i").first
+
+            if cell.count() > 0:
+                matched_dom_label = cell.inner_text().strip()
+                cell.click()
+                page.wait_for_timeout(2_500)
+
+                for _ in range(15):
+                    page_syms = page.evaluate(
+                        """() => {
+                            const out = [];
+                            const rows = document.querySelectorAll('table tbody tr');
+                            for (const tr of rows) {
+                                const text = (tr.innerText || '');
+                                if (!/9:25\\s*am/i.test(text)) continue;
+                                const links = tr.querySelectorAll('a[href]');
+                                for (const a of links) {
+                                    const txt = (a.innerText || '').trim().toUpperCase();
+                                    if (/^[A-Z][A-Z0-9&-]{1,19}$/.test(txt)) {
+                                        out.push(txt);
+                                        break;
+                                    }
+                                }
+                            }
+                            return out;
+                        }"""
+                    )
+                    before = len(dom_syms)
+                    for s in page_syms:
+                        if s not in dom_syms and not is_etf_symbol(s):
+                            dom_syms.append(s)
+
+                    next_btn = page.locator("button:has-text('Next'):not([disabled]), a:has-text('Next'):not(.disabled)").first
+                    if next_btn.count() > 0 and next_btn.is_visible() and next_btn.is_enabled():
+                        next_btn.click()
+                        page.wait_for_timeout(1_000)
+                        if len(dom_syms) == before:
+                            break
+                    else:
+                        break
+        except Exception:
+            pass
+
+        browser.close()
+
+    if dom_syms:
+        print(f"Chartink Backtest DOM hit for [{matched_dom_label}]: {len(dom_syms)} equity symbols.", flush=True)
+        return matched_dom_label, dom_syms
+
+    return None, []
+
+
+def poll_backtest_until_925_appears() -> list[str]:
+    """
+    Waits until 9:27:00 AM IST, then polls Chartink's Backtest section every 1 minute
+    until today's exact 'DD-MM-YYYY 9:25 am' result appears (up to 9:35 AM IST).
+    If not found by 9:35 AM IST, falls back cleanly to live Chartink scrape.
+    """
+    wait_until_time(
+        BACKTEST_POLL_START_HOUR,
+        BACKTEST_POLL_START_MINUTE,
+        BACKTEST_POLL_START_SECOND,
+        "Chartink 9:25 AM Backtest 1-minute polling",
+    )
+
+    today_str = now_ist().strftime("%Y-%m-%d")
+    attempt = 0
+
+    while True:
+        now = now_ist()
+        attempt += 1
+        print(
+            f"[{now.strftime('%H:%M:%S')}] Backtest Poll #{attempt}: checking Chartink Backtest for {today_str} 9:25 AM...",
+            flush=True,
+        )
+        try:
+            label, syms = fetch_chartink_backtest_925(target_date_str=today_str, allow_latest_925=False)
+            if label and syms:
+                print(
+                    f"[{now_ist().strftime('%H:%M:%S')}] SUCCESS! Captured exact [{label}] backtest list ({len(syms)} symbols).",
+                    flush=True,
+                )
+                return syms
+            else:
+                print(f"[{now_ist().strftime('%H:%M:%S')}] {today_str} 9:25 AM not yet on Chartink Backtest.", flush=True)
+        except Exception as e:
+            print(f"[{now_ist().strftime('%H:%M:%S')}] Backtest poll warning: {e}", flush=True)
+
+        # Check deadline (9:35 AM IST)
+        now_check = now_ist()
+        if (now_check.hour > BACKTEST_POLL_DEADLINE_HOUR) or (
+            now_check.hour == BACKTEST_POLL_DEADLINE_HOUR and now_check.minute >= BACKTEST_POLL_DEADLINE_MINUTE
+        ):
+            print(
+                f"[{now_check.strftime('%H:%M:%S')}] Reached 9:35 AM deadline without Backtest 9:25 AM row. "
+                "Falling back to live Chartink table scrape.",
+                flush=True,
+            )
+            return fetch_chartink_symbols()
+
+        time.sleep(BACKTEST_POLL_INTERVAL_SEC)
 
 
 def fetch_isin_map() -> dict[str, str]:
@@ -586,6 +884,219 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
     return state
 
 
+
+
+def merge_late_chartink_symbols() -> dict | None:
+    """
+    Safety Pass 2 (9:30:30 AM IST): Re-scrapes Chartink once more in case Chartink's
+    9:25 AM candle refresh lagged slightly past 9:28 AM. Merges ONLY new symbols into
+    today's frozen watchlist without overwriting already-locked or alerted stocks.
+    """
+    state = load_today_state()
+    if state is None:
+        return run_step1_and_step2a()
+
+    now = now_ist()
+    today_str = now.strftime("%Y-%m-%d")
+    time_str = now.strftime("%H:%M:%S")
+
+    existing_syms = {s["symbol"] for s in state.get("stocks", [])}
+    raw_symbols = fetch_chartink_symbols()
+    new_symbols = [s for s in raw_symbols if s not in existing_syms]
+
+    if not new_symbols:
+        print(f"[{time_str}] 9:30 AM safety merge: 0 new late-arriving symbols on Chartink.", flush=True)
+        return state
+
+    print(f"[{time_str}] 9:30 AM safety merge: evaluating {len(new_symbols)} newly appeared Chartink symbols...", flush=True)
+    isin_map = fetch_isin_map()
+    yf_syms = [f"{s}.NS" for s in new_symbols]
+
+    d1 = yf.download(
+        yf_syms, period="2mo", interval="1d", group_by="ticker",
+        auto_adjust=True, threads=True, progress=False
+    )
+    d1m = yf.download(
+        yf_syms, period="1d", interval="1m", group_by="ticker",
+        auto_adjust=True, threads=True, progress=False
+    )
+
+    dummy_stocks = [{"symbol": s, "isin": isin_map.get(s, "")} for s in new_symbols]
+    upstox_live = fetch_upstox_live(dummy_stocks)
+
+    added_stocks = []
+    universe_rows = []
+    late_2a_hits = []
+
+    for sym in new_symbols:
+        yf_sym = f"{sym}.NS"
+        try:
+            df1 = extract_ticker_df(d1, yf_sym, len(yf_syms)).dropna(subset=["Close", "Volume"])
+            df1m = extract_ticker_df(d1m, yf_sym, len(yf_syms)).dropna(subset=["Open", "High", "Low", "Close", "Volume"])
+            if len(df1) < 21 or df1m.empty:
+                continue
+
+            last_bar_date = df1.index[-1].strftime("%Y-%m-%d")
+            hist_df = df1.iloc[:-1] if last_bar_date == today_str else df1
+            if len(hist_df) < 20:
+                continue
+
+            prev_close = float(hist_df["Close"].iloc[-1])
+            avg_vol_20d = float(hist_df["Volume"].iloc[-20:].mean())
+            if prev_close < MIN_PRICE or avg_vol_20d <= 0:
+                continue
+
+            avg20d_cr = round((avg_vol_20d * prev_close) / 1e7, 2)
+
+            day_open = float(df1m["Open"].iloc[0])
+            yf_ltp = float(df1m["Close"].iloc[-1])
+            high_so_far = float(df1m["High"].max())
+            low_so_far = float(df1m["Low"].min())
+            vol_so_far = float(df1m["Volume"].sum())
+
+            if sym in upstox_live and upstox_live[sym]["price"] > 0:
+                live_ltp = upstox_live[sym]["price"]
+                vol_so_far = max(vol_so_far, float(upstox_live[sym]["volume"]))
+                high_so_far = max(high_so_far, live_ltp)
+                low_so_far = min(low_so_far, live_ltp)
+            else:
+                live_ltp = yf_ltp
+
+            open_gap_pct = round(((day_open - prev_close) / prev_close) * 100, 2)
+            gain_now = round(((live_ltp - prev_close) / prev_close) * 100, 2)
+            vol_ratio = round(vol_so_far / avg_vol_20d, 2)
+            clv_now = round((live_ltp - low_so_far) / (high_so_far - low_so_far), 2) if high_so_far > low_so_far else 1.0
+
+            passed_step1 = (avg20d_cr <= MAX_AVG_TURNOVER_20D_CR) and (open_gap_pct <= MAX_OPEN_GAP_PCT)
+
+            universe_rows.append({
+                "date": today_str,
+                "captured_time_ist": time_str,
+                "symbol": sym,
+                "prev_close": round(prev_close, 2),
+                "day_open": round(day_open, 2),
+                "open_gap_pct": open_gap_pct,
+                "price_925": round(live_ltp, 2),
+                "high_925": round(high_so_far, 2),
+                "vol10m_ratio": vol_ratio,
+                "avg20d_cr": avg20d_cr,
+                "passed_step1": passed_step1,
+            })
+
+            if not passed_step1:
+                continue
+
+            entry = {
+                "symbol": sym,
+                "yf_symbol": yf_sym,
+                "isin": isin_map.get(sym, ""),
+                "prev_close": round(prev_close, 2),
+                "day_open": round(day_open, 2),
+                "open_gap_pct": open_gap_pct,
+                "price_925": round(live_ltp, 2),
+                "high_925": round(high_so_far, 2),
+                "avg_vol_20d": int(avg_vol_20d),
+                "avg20d_cr": avg20d_cr,
+                "vol10m_ratio": vol_ratio,
+                "alerted_today": False,
+                "alerted_stage": "",
+                "alert_price": 0.0,
+                "alert_time": "",
+                "post_high": 0.0,
+                "post_low": 0.0,
+                "hit_5pct_notified": False,
+                "stop_notified": False,
+            }
+
+            if (
+                vol_ratio >= MIN_VOL_OPEN_RATIO
+                and MIN_GAIN_AT_925_PCT <= gain_now <= MAX_GAIN_AT_925_PCT
+                and clv_now >= 0.70
+            ):
+                late_2a_hits.append({
+                    **entry,
+                    "alert_price": round(live_ltp, 2),
+                    "gain_pct": gain_now,
+                    "intraday_clv": clv_now,
+                    "day_vol": int(vol_so_far),
+                    "day_vol_mult": vol_ratio,
+                })
+
+            added_stocks.append(entry)
+        except Exception:
+            continue
+
+    append_csv_rows(UNIVERSE_LOG_CSV, UNIVERSE_HEADERS, universe_rows)
+
+    if not added_stocks:
+        print(f"[{time_str}] 9:30 AM safety merge: 0 late symbols passed Step 1 filters.", flush=True)
+        return state
+
+    alerts_sent_today = int(state.get("alerts_sent", 0))
+    remaining_slots = max(0, MAX_ALERTS_PER_DAY - alerts_sent_today)
+
+    late_2a_hits.sort(key=lambda x: x["vol10m_ratio"], reverse=True)
+    selected_late = late_2a_hits[:remaining_slots]
+
+    alerted_map = {s["symbol"]: s["alert_price"] for s in selected_late}
+    alert_ts = now.strftime("%Y-%m-%d %H:%M:%S")
+    for s in added_stocks:
+        if s["symbol"] in alerted_map:
+            apx = alerted_map[s["symbol"]]
+            s["alerted_today"] = True
+            s["alerted_stage"] = "STEP2A_925AM_LATE"
+            s["alert_price"] = apx
+            s["alert_time"] = alert_ts
+            s["post_high"] = apx
+            s["post_low"] = apx
+
+    state["stocks"].extend(added_stocks)
+    state["alerts_sent"] = alerts_sent_today + len(selected_late)
+    save_state(state)
+
+    if selected_late:
+        alert_rows = []
+        lines = [f"⚡ *CHARTINK 925 BLASTER — 9:25 AM LATE SYNC ({now.strftime('%I:%M %p IST')})*"]
+        lines.append(f"_Merged {len(added_stocks)} delayed Chartink stocks | Live Entry Alerts:_\n")
+        for idx, s in enumerate(selected_late, 1):
+            t5 = round(s["alert_price"] * (1 + TARGET_MILESTONE_PCT / 100.0), 2)
+            sl = round(s["alert_price"] * (1 + STOP_INVALIDATION_PCT / 100.0), 2)
+            lines.append(
+                f"{idx}. *{s['symbol']}* — Live ₹{s['alert_price']} (*+{s['gain_pct']}%*)\n"
+                f"   • Open Vol: *{s['vol10m_ratio']}x* avg | Turnover: ₹{s['avg20d_cr']} Cr\n"
+                f"   • +5% Target: ₹{t5} | -2.5% Stop: ₹{sl}"
+            )
+            alert_rows.append({
+                "date": today_str,
+                "time_ist": time_str,
+                "stage": "STEP2A_925AM_LATE",
+                "symbol": s["symbol"],
+                "prev_close": s["prev_close"],
+                "day_open": s["day_open"],
+                "open_gap_pct": s["open_gap_pct"],
+                "high_925": s["high_925"],
+                "alert_price": s["alert_price"],
+                "gain_pct": s["gain_pct"],
+                "vol10m_ratio": s["vol10m_ratio"],
+                "candle_15m_vel": "",
+                "day_vol_mult": s["day_vol_mult"],
+                "intraday_clv": s["intraday_clv"],
+                "avg20d_cr": s["avg20d_cr"],
+                "eod_high": "",
+                "eod_close": "",
+                "max_gain_from_alert_pct": "",
+                "close_pnl_from_alert_pct": "",
+                "status": "PENDING_EOD",
+            })
+        append_csv_rows(ALERTS_LOG_CSV, ALERTS_HEADERS, alert_rows)
+        send_telegram("\n".join(lines))
+    else:
+        print(f"[{time_str}] 9:30 AM safety merge: added {len(added_stocks)} delayed stocks to watchlist (0 instant hits).", flush=True)
+
+    git_sync_records("Merged delayed 9:25 AM Chartink symbols")
+    return state
+
+
 # ==============================================================================
 # STEP 2B: SINGLE LIVE POLL CYCLE (STRICT POST-ALERT TARGET/SL + SUDDEN BLAST)
 # ==============================================================================
@@ -685,7 +1196,7 @@ def run_step2b_single_poll():
                 continue
 
             # 2) Check remaining 9:25 AM watchlist stocks for a SUDDEN BREAKOUT (before 2:00 PM IST only)
-            if remaining_blast_slots > 0 and now.hour < NEW_BREAKOUT_CUTOFF_HOUR:
+            if remaining_blast_slots > 0 and (now.hour < NEW_BREAKOUT_CUTOFF_HOUR or (now.hour == NEW_BREAKOUT_CUTOFF_HOUR and now.minute < NEW_BREAKOUT_CUTOFF_MINUTE)):
                 prev_close = meta["prev_close"]
                 gain_pct = round(((live_price - prev_close) / prev_close) * 100, 2)
                 intraday_clv = round((live_price - day_low) / (day_high - day_low), 2) if day_high > day_low else 1.0
@@ -796,20 +1307,44 @@ def run_step2b_single_poll():
         print(f"[{time_str}] Live poll OK: monitoring {len(stocks)} stocks (no new breakout/target/SL).", flush=True)
 
 
+def wait_until_time(hour: int, minute: int, second: int, reason: str):
+    """Holds execution cleanly until the exact IST target time."""
+    now = now_ist()
+    target = now.replace(hour=hour, minute=minute, second=second, microsecond=0)
+    if now < target:
+        wait_secs = (target - now).total_seconds()
+        print(
+            f"[{now.strftime('%H:%M:%S')}] Runner is warm & ready early. "
+            f"Waiting {int(wait_secs)}s until {target.strftime('%H:%M:%S IST')} ({reason})...",
+            flush=True,
+        )
+        while True:
+            rem = (target - now_ist()).total_seconds()
+            if rem <= 0:
+                break
+            time.sleep(min(15, rem))
+        print(f"[{now_ist().strftime('%H:%M:%S')}] Reached {target.strftime('%H:%M:%S IST')}! Proceeding with {reason}.", flush=True)
+
+
+def wait_until_925am():
+    wait_until_time(BACKTEST_POLL_START_HOUR, BACKTEST_POLL_START_MINUTE, BACKTEST_POLL_START_SECOND, "9:27 AM Backtest polling start")
+
+
 # ==============================================================================
-# CONTINUOUS LIVE LOOP (9:25 AM -> 3:15 PM IST, CHECKS EVERY 2 MINUTES)
+# CONTINUOUS LIVE LOOP (WARM START <9:20 AM -> 9:27 AM 1-MIN BACKTEST POLL -> 3:05 PM IST)
 # ==============================================================================
 def run_live_session():
     print(f"[{now_ist().strftime('%H:%M:%S')}] Starting CHARTINK 925 BLASTER continuous live session...", flush=True)
-    # 1) Initialize today's 9:25 AM watchlist if not already recorded
+    # 1) Wait until 9:27 AM IST, then poll Chartink Backtest every 1 minute until exact 9:25 AM list appears
     if load_today_state() is None:
-        run_step1_and_step2a()
+        syms_925 = poll_backtest_until_925_appears()
+        run_step1_and_step2a(override_symbols=syms_925)
 
-    # 2) Stay running live until 3:15 PM IST
+    # 2) Stay running live until 3:05 PM IST (safe under GitHub's 6-hour job cap)
     while True:
         now = now_ist()
         if (now.hour > LIVE_LOOP_END_HOUR) or (now.hour == LIVE_LOOP_END_HOUR and now.minute >= LIVE_LOOP_END_MINUTE):
-            print(f"[{now.strftime('%H:%M:%S')}] Reached 3:15 PM IST. Ending live loop cleanly.", flush=True)
+            print(f"[{now.strftime('%H:%M:%S')}] Reached {LIVE_LOOP_END_HOUR:02d}:{LIVE_LOOP_END_MINUTE:02d} IST. Ending live loop cleanly.", flush=True)
             break
 
         try:
@@ -937,10 +1472,15 @@ def run_health_check():
     print(f"  - Telegram Secrets Present   : {has_tg}", flush=True)
     if scan_url:
         try:
-            syms = fetch_chartink_symbols()
-            print(f"  - Live Chartink Playwright Scrape OK ({len(syms)} symbols): {syms[:10]}", flush=True)
+            bt_label, bt_syms = fetch_chartink_backtest_925(allow_latest_925=True)
+            print(f"  - Backtest 9:25 AM Scrape OK [{bt_label}] ({len(bt_syms)} symbols): {bt_syms[:12]}", flush=True)
         except Exception as e:
-            print(f"  - Chartink Scrape Warning: {e}", flush=True)
+            print(f"  - Backtest Scrape Warning: {e}", flush=True)
+        try:
+            syms = fetch_chartink_symbols()
+            print(f"  - Live Chartink Fallback Scrape OK ({len(syms)} symbols): {syms[:10]}", flush=True)
+        except Exception as e:
+            print(f"  - Live Scrape Warning: {e}", flush=True)
 
 
 def run_auto_by_ist():
@@ -962,7 +1502,8 @@ if __name__ == "__main__":
     elif args.mode == "live":
         run_live_session()
     elif args.mode == "morning925":
-        run_step1_and_step2a()
+        syms_925 = poll_backtest_until_925_appears()
+        run_step1_and_step2a(override_symbols=syms_925)
     elif args.mode == "intraday":
         run_step2b_single_poll()
     elif args.mode == "audit":
