@@ -7,8 +7,10 @@ on:
       - '.github/workflows/chartink_925_sniper.yml'
 
   schedule:
-    # Starts live continuous session at 9:25 AM IST (03:55 UTC, Mon-Fri) -> runs until 3:15 PM IST
-    - cron: '55 3 * * 1-5'
+    # Warm-starts runner at 9:12 AM IST (03:42 UTC, Mon-Fri) — ready before 9:20 AM.
+    # Waits until 9:27:00 AM IST, polls Chartink Backtest every 1 minute for exact "DD-MM-YYYY 9:25 am" stocks,
+    # records 100% of them, and tracks live breakouts + targets/SLs until 3:05 PM IST.
+    - cron: '42 3 * * 1-5'
     # EOD Backend P&L Audit at 3:47 PM IST (10:17 UTC, Mon-Fri)
     - cron: '17 10 * * 1-5'
 
@@ -24,7 +26,7 @@ concurrency:
 jobs:
   blaster:
     runs-on: ubuntu-latest
-    timeout-minutes: 355
+    timeout-minutes: 350
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -40,7 +42,7 @@ jobs:
           pip install -r requirements.txt
           python -m playwright install chromium
 
-      - name: Run CHARTINK 925 BLASTER (Live Continuous)
+      - name: Run CHARTINK 925 BLASTER (Backtest 9:25 AM 1-Min Poller + Live Tracker)
         env:
           CHARTINK_URL: ${{ secrets.CHARTINK_URL }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
