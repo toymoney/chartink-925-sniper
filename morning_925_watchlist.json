@@ -78,7 +78,8 @@
       "vol10m_ratio": 0.7,
       "alerted_today": true,
       "alerted_stage": "STEP2A_920AM",
-      "hit_5pct_notified": true
+      "hit_5pct_notified": true,
+      "stop_notified": true
     },
     {
       "symbol": "STALLION",
