@@ -15,6 +15,15 @@ on:
     - cron: '17 10 * * 1-5'
 
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Leave as auto for normal runs, or pick check to test Backtest 9:25 AM scrape anytime'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - check
 
 permissions:
   contents: write
@@ -51,6 +60,8 @@ jobs:
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
         run: |
           if [ "${{ github.event_name }}" == "push" ]; then
+            python chartink_925_sniper.py --mode check
+          elif [ "${{ github.event_name }}" == "workflow_dispatch" ] && [ "${{ github.event.inputs.mode }}" == "check" ]; then
             python chartink_925_sniper.py --mode check
           else
             python chartink_925_sniper.py --mode auto
