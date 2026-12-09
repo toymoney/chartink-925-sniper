@@ -143,6 +143,13 @@ def send_telegram(message: str):
             json={"chat_id": chat_id, "text": message, "parse_mode": "Markdown"},
             timeout=15,
         )
+        if r.status_code == 400 and "parse entities" in r.text:
+            print("Telegram Markdown parse warning — retrying cleanly as plain text...", flush=True)
+            r = requests.post(
+                url,
+                json={"chat_id": chat_id, "text": message},
+                timeout=15,
+            )
         if r.status_code != 200:
             print(f"Telegram API error {r.status_code}: {r.text}", flush=True)
         else:
@@ -1445,7 +1452,7 @@ def run_step3_audit():
     if alert_outcomes:
         lines.append("*Live Alerts Verified (From Alert Price):*")
         for sym, stg, apx, mg, cpnl, st in alert_outcomes:
-            lines.append(f"• *{sym}* ({stg}) @ ₹{apx}: Max +{mg}% | Close {cpnl:+.2f}% ({st})")
+            lines.append(f"• *{sym}* ({stg.replace('_', ' ')}) @ ₹{apx}: Max +{mg}% | Close {cpnl:+.2f}% ({st.replace('_', ' ')})")
         lines.append("")
     else:
         lines.append("_No alerts fired today._\n")
@@ -1454,7 +1461,7 @@ def run_step3_audit():
     if winners:
         lines.append("*All 9:25 AM Stocks Moving >= +5%:*")
         for sym, gh, gc, stg in winners:
-            tag = f"✅ {stg}" if stg else "⚪ Missed"
+            tag = f"✅ {stg.replace('_', ' ')}" if stg else "⚪ Missed"
             lines.append(f"• *{sym}*: High +{gh}% | Close {gc:+.2f}% ({tag})")
     else:
         lines.append(f"_0 of {len(stocks)} morning stocks gained >= 5% today._")
