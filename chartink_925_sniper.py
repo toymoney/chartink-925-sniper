@@ -264,7 +264,7 @@ def fetch_chartink_symbols() -> list[str]:
                         if (foundInRow) continue;
                         const cells = Array.from(tr.querySelectorAll('td')).map(td => (td.innerText || '').trim());
                         for (const c of cells) {
-                            if (/^[A-Z][A-Z0-9&-]{1,19}$/.test(c)) {
+                            if (/^(?=.*[A-Z])[A-Z0-9&-]{2,20}$/.test(c)) {
                                 out.push(c);
                                 break;
                             }
@@ -378,7 +378,7 @@ def _extract_tickers_from_backtest_bucket(bucket) -> list[str]:
                     if isinstance(v, str):
                         code = v.strip().upper()
                         if (
-                            re.fullmatch(r"[A-Z][A-Z0-9&-]{1,19}", code)
+                            re.fullmatch(r"(?=.*[A-Z])[A-Z0-9&-]{2,20}", code)
                             and code not in CHARTINK_META_WORDS
                             and not is_etf_symbol(code)
                         ):
@@ -393,7 +393,7 @@ def _extract_tickers_from_backtest_bucket(bucket) -> list[str]:
             if isinstance(item, str) and i + 1 < len(bucket) and isinstance(bucket[i + 1], (int, float)):
                 code = item.strip().upper()
                 if (
-                    re.fullmatch(r"[A-Z][A-Z0-9&-]{1,19}", code)
+                    re.fullmatch(r"(?=.*[A-Z])[A-Z0-9&-]{2,20}", code)
                     and code not in CHARTINK_META_WORDS
                     and not is_etf_symbol(code)
                 ):
@@ -406,7 +406,7 @@ def _extract_tickers_from_backtest_bucket(bucket) -> list[str]:
         if isinstance(item, str):
             code = item.strip().upper()
             if (
-                re.fullmatch(r"[A-Z][A-Z0-9&-]{1,19}", code)
+                re.fullmatch(r"(?=.*[A-Z])[A-Z0-9&-]{2,20}", code)
                 and code not in CHARTINK_META_WORDS
                 and not is_etf_symbol(code)
             ):
@@ -458,7 +458,7 @@ def _find_925_in_backtest_json(payload, target_date_str: str, allow_latest_925: 
                         v = r.get(k)
                         if isinstance(v, str):
                             c = v.strip().upper()
-                            if re.fullmatch(r"[A-Z][A-Z0-9&-]{1,19}", c) and not is_etf_symbol(c):
+                            if re.fullmatch(r"(?=.*[A-Z])[A-Z0-9&-]{2,20}", c) and not is_etf_symbol(c):
                                 matched_syms.append(c)
                                 matched_label = dt.strftime("%d-%m-%Y %I:%M %p IST")
                             break
@@ -559,7 +559,7 @@ def fetch_chartink_backtest_925(target_date_str: str | None = None, allow_latest
                                 const links = tr.querySelectorAll('a[href]');
                                 for (const a of links) {
                                     const txt = (a.innerText || '').trim().toUpperCase();
-                                    if (/^[A-Z][A-Z0-9&-]{1,19}$/.test(txt)) {
+                                    if (/^(?=.*[A-Z])[A-Z0-9&-]{2,20}$/.test(txt)) {
                                         out.push(txt);
                                         break;
                                     }
