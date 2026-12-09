@@ -1,7 +1,7 @@
 {
   "date": "2026-12-09",
   "captured_at": "09:26:16",
-  "alerts_sent": 3,
+  "alerts_sent": 4,
   "stocks": [
     {
       "symbol": "KABRAEXTRU",
@@ -15,8 +15,14 @@
       "avg_vol_20d": 40675,
       "avg20d_cr": 3.26,
       "vol10m_ratio": 0.08,
-      "alerted_today": false,
-      "alerted_stage": ""
+      "alerted_today": true,
+      "alerted_stage": "STEP2B_BLAST",
+      "alert_price": 839.9,
+      "alert_time": "2026-12-09 14:39:18",
+      "post_high": 839.9,
+      "post_low": 839.9,
+      "hit_5pct_notified": false,
+      "stop_notified": false
     },
     {
       "symbol": "GUJTHEM",
@@ -48,7 +54,7 @@
       "alerted_today": true,
       "alerted_stage": "STEP2A_920AM",
       "stop_notified": true,
-      "post_high": 351.7,
+      "post_high": 358.9,
       "post_low": 334.75,
       "hit_5pct_notified": true
     },
@@ -83,7 +89,7 @@
       "alerted_stage": "STEP2A_920AM",
       "hit_5pct_notified": true,
       "stop_notified": true,
-      "post_high": 199.47,
+      "post_high": 215.62,
       "post_low": 198.73
     },
     {
@@ -100,7 +106,7 @@
       "vol10m_ratio": 0.35,
       "alerted_today": true,
       "alerted_stage": "STEP2A_920AM",
-      "post_high": 201.36,
+      "post_high": 205.0,
       "post_low": 197.0
     },
     {
