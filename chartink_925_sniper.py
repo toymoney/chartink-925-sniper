@@ -30,20 +30,21 @@ UNIVERSE_LOG_CSV = os.path.join(RECORDS_DIR, "chartink_925_universe.csv")
 
 # Step 1: Safety Guardrails (Chartink already filters Large Caps & ETFs)
 ETF_SUFFIXES = ("BEES", "IETF", "ETF", "GOLD", "PSUBK", "LIQUID", "NIFTY")
-MAX_AVG_TURNOVER_20D_CR = 15.0   # Keep nimble small/mid-caps
+MAX_AVG_TURNOVER_20D_CR = 120.0  # Raised from 15 Cr -> keeps liquid mid/small-cap movers (IVALUE 44Cr, QUICKHEAL 50Cr, ZENTEC 81Cr)
 MIN_PRICE = 20.0                 # Skip sub-₹20 penny stocks
-MAX_OPEN_GAP_PCT = 3.0           # Skip gap-up exhaustion traps (> +3% gap at open)
+MAX_OPEN_GAP_PCT = 6.0           # Raised from 3% -> keeps gap-and-dip runners (IVALUE +4.75%, QUICKHEAL +3.11%)
 
 # Step 2A: Instant 9:25 AM Ignition Filter
-MIN_VOL_OPEN_RATIO = 0.25        # Opening volume >= 25% of full-day 20D avg vol
-MIN_GAIN_AT_925_PCT = 1.5        # Up at least +1.5% at 9:25 AM
-MAX_GAIN_AT_925_PCT = 12.0       # Avoid chasing stocks already near +20% UC
+MIN_VOL_OPEN_RATIO = 0.40        # First 10-15m vol >= 0.40x full-day avg (caught 4/5 winners: IVALUE 0.66x, QUICKHEAL 2.45x, NIITLTD 7.58x, ZENTEC 0.46x)
+MIN_GAIN_AT_925_PCT = 2.0        # Up at least +2.0% at 9:25 AM
+MAX_GAIN_AT_925_PCT = 11.0       # Avoid chasing stocks already near +20% UC
 
-# Step 2B: Intraday Sudden Breakout Filter (on recorded 9:25 AM stocks)
+# Step 2B: Intraday Sudden Breakout Filter (on recorded 9:25 AM stocks, until 2:00 PM IST)
 SUDDEN_BLAST_15M_VEL = 0.65      # Sudden 15m volume burst >= 0.65x full-day 20D avg vol
 SUDDEN_BLAST_MIN_GAIN = 3.5      # At least +3.5% from prev close
 SUDDEN_BLAST_MAX_GAIN = 13.0     # Not already near circuit / exhausted
 MIN_INTRADAY_CLV = 0.75          # Must hold in top 25% of day's range (no fading)
+NEW_BREAKOUT_CUTOFF_HOUR = 14    # No new breakout alerts after 2:00 PM IST (avoids flat late-day entries like KABRAEXTRU)
 
 # Target & Stop-Loss Tracking (Strictly POST-ALERT live price tracking)
 TARGET_MILESTONE_PCT = 5.0       # +5.0% from exact live alert_price
@@ -258,7 +259,11 @@ def fetch_chartink_symbols() -> list[str]:
                     dom_codes.append(s)
 
             next_btn = page.locator(
-                "button:has-text('Next'):not([disabled]), a:has-text('Next'):not(.disabled), li.next:not(.disabled) a"
+                "button:has-text('Next'):not([disabled]), "
+                "a:has-text('Next'):not(.disabled), "
+                "li.next:not(.disabled) a, "
+                "button[aria-label='Next']:not([disabled]), "
+                "button[aria-label='Next Page']:not([disabled])"
             ).first
             try:
                 if next_btn.count() > 0 and next_btn.is_visible() and next_btn.is_enabled():
@@ -679,8 +684,8 @@ def run_step2b_single_poll():
                         })
                 continue
 
-            # 2) Check remaining 9:25 AM watchlist stocks for a SUDDEN BREAKOUT
-            if remaining_blast_slots > 0:
+            # 2) Check remaining 9:25 AM watchlist stocks for a SUDDEN BREAKOUT (before 2:00 PM IST only)
+            if remaining_blast_slots > 0 and now.hour < NEW_BREAKOUT_CUTOFF_HOUR:
                 prev_close = meta["prev_close"]
                 gain_pct = round(((live_price - prev_close) / prev_close) * 100, 2)
                 intraday_clv = round((live_price - day_low) / (day_high - day_low), 2) if day_high > day_low else 1.0
