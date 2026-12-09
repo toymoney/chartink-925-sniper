@@ -7,11 +7,9 @@ on:
       - '.github/workflows/chartink_925_sniper.yml'
 
   schedule:
-    # 9:25 AM IST opening capture + instant check (03:55 UTC, Mon-Fri)
+    # Starts live continuous session at 9:25 AM IST (03:55 UTC, Mon-Fri) -> runs until 3:15 PM IST
     - cron: '55 3 * * 1-5'
-    # Periodic check every 15 mins from 9:37 AM to 3:22 PM IST (Mon-Fri)
-    - cron: '7,22,37,52 4-9 * * 1-5'
-    # 3:47 PM IST EOD backend P&L audit (10:17 UTC, Mon-Fri)
+    # EOD Backend P&L Audit at 3:47 PM IST (10:17 UTC, Mon-Fri)
     - cron: '17 10 * * 1-5'
 
   workflow_dispatch:
@@ -21,11 +19,12 @@ permissions:
 
 concurrency:
   group: chartink-925-blaster
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   blaster:
     runs-on: ubuntu-latest
+    timeout-minutes: 355
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -41,7 +40,7 @@ jobs:
           pip install -r requirements.txt
           python -m playwright install chromium
 
-      - name: Run CHARTINK 925 BLASTER
+      - name: Run CHARTINK 925 BLASTER (Live Continuous)
         env:
           CHARTINK_URL: ${{ secrets.CHARTINK_URL }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -54,11 +53,3 @@ jobs:
           else
             python chartink_925_sniper.py --mode auto
           fi
-
-      - name: Commit frozen watchlist & backend records
-        if: github.event_name != 'push'
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add morning_925_watchlist.json records/ || true
-          git diff --staged --quiet || (git commit -m "Auto-update CHARTINK 925 BLASTER records" && git push)
