@@ -47,7 +47,10 @@
       "vol10m_ratio": 0.33,
       "alerted_today": true,
       "alerted_stage": "STEP2A_920AM",
-      "stop_notified": true
+      "stop_notified": true,
+      "post_high": 351.7,
+      "post_low": 334.75,
+      "hit_5pct_notified": true
     },
     {
       "symbol": "LIBERTSHOE",
@@ -79,7 +82,9 @@
       "alerted_today": true,
       "alerted_stage": "STEP2A_920AM",
       "hit_5pct_notified": true,
-      "stop_notified": true
+      "stop_notified": true,
+      "post_high": 199.47,
+      "post_low": 198.73
     },
     {
       "symbol": "STALLION",
@@ -94,7 +99,9 @@
       "avg20d_cr": 9.05,
       "vol10m_ratio": 0.35,
       "alerted_today": true,
-      "alerted_stage": "STEP2A_920AM"
+      "alerted_stage": "STEP2A_920AM",
+      "post_high": 201.36,
+      "post_low": 197.0
     },
     {
       "symbol": "HINDWAREAP",
