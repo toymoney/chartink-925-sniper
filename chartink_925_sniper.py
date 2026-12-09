@@ -4,7 +4,8 @@ import io
 import json
 import os
 import re
-import sys
+import subprocess
+import time
 from datetime import datetime, timedelta, timezone
 import pandas as pd
 import requests
@@ -12,7 +13,7 @@ import yfinance as yf
 from playwright.sync_api import sync_playwright
 
 # ==============================================================================
-# CONFIGURATION — CHARTINK 925 BLASTER (ALL-DAY TRACKING + 5% TARGET PING)
+# CONFIGURATION — CHARTINK 925 BLASTER (LIVE CONTINUOUS TRACKER)
 # ==============================================================================
 IST = timezone(timedelta(hours=5, minutes=30))
 UPSTOX_QUOTE_URL = "https://api.upstox.com/v2/market-quote/quotes"
@@ -29,29 +30,30 @@ UNIVERSE_LOG_CSV = os.path.join(RECORDS_DIR, "chartink_925_universe.csv")
 
 # Step 1: Safety Guardrails (Chartink already filters Large Caps & ETFs)
 ETF_SUFFIXES = ("BEES", "IETF", "ETF", "GOLD", "PSUBK", "LIQUID", "NIFTY")
-MAX_AVG_TURNOVER_20D_CR = 15.0   # Safety cap to keep nimble small/mid-caps
+MAX_AVG_TURNOVER_20D_CR = 15.0   # Keep nimble small/mid-caps
 MIN_PRICE = 20.0                 # Skip sub-₹20 penny stocks
 MAX_OPEN_GAP_PCT = 3.0           # Skip gap-up exhaustion traps (> +3% gap at open)
 
-# Step 2A: Instant 9:20 AM Ignition Filter
-MIN_VOL_OPEN_RATIO = 0.18        # Opening volume >= 18% of full-day 20D avg vol
-MIN_GAIN_AT_925_PCT = 1.5        # Up at least +1.5% at open capture
+# Step 2A: Instant 9:25 AM Ignition Filter
+MIN_VOL_OPEN_RATIO = 0.25        # Opening volume >= 25% of full-day 20D avg vol
+MIN_GAIN_AT_925_PCT = 1.5        # Up at least +1.5% at 9:25 AM
 MAX_GAIN_AT_925_PCT = 12.0       # Avoid chasing stocks already near +20% UC
 
-# Step 2B: All-Day Intraday Watchlist Breakout Filter (9:37 AM - 3:22 PM IST)
-MIN_CANDLE_15M_VELOCITY = 0.50   # Single 15m candle >= 50% of full-day 20D avg vol
-MIN_DAY_VOL_MULT = 1.50          # OR cumulative day vol >= 1.5x full-day 20D avg vol
-MIN_INTRADAY_GAIN_PCT = 3.0      # Up at least +3.0% from prev close
-MAX_INTRADAY_GAIN_PCT = 14.0     # Avoid chasing locked/exhausted moves
+# Step 2B: Intraday Sudden Breakout Filter (on recorded 9:25 AM stocks)
+SUDDEN_BLAST_15M_VEL = 0.65      # Sudden 15m volume burst >= 0.65x full-day 20D avg vol
+SUDDEN_BLAST_MIN_GAIN = 3.5      # At least +3.5% from prev close
+SUDDEN_BLAST_MAX_GAIN = 13.0     # Not already near circuit / exhausted
 MIN_INTRADAY_CLV = 0.75          # Must hold in top 25% of day's range (no fading)
 
-# Focused Target & Sudden Blast Settings (No All-Day Noise)
-TARGET_MILESTONE_PCT = 5.0       # Alert when a given trade hits +5% target
-STOP_INVALIDATION_PCT = -2.5     # Alert if a given trade drops -2.5% from alert price
-SUDDEN_BLAST_15M_VEL = 0.75      # Sudden 15m volume burst >= 0.75x full-day 20D avg vol
-SUDDEN_BLAST_MIN_GAIN = 3.5      # At least +3.5% from prev close
-SUDDEN_BLAST_MAX_GAIN = 12.0     # Not already near circuit / exhausted
-MAX_ALERTS_PER_DAY = 3           # Clean cap so you aren't spammed
+# Target & Stop-Loss Tracking (Strictly POST-ALERT live price tracking)
+TARGET_MILESTONE_PCT = 5.0       # +5.0% from exact live alert_price
+STOP_INVALIDATION_PCT = -2.5     # -2.5% from exact live alert_price
+MAX_ALERTS_PER_DAY = 5           # Cap total live buy alerts per day
+
+# Live Loop Settings (Stays running continuously until 3:15 PM IST)
+POLL_INTERVAL_SECONDS = 120      # Check live prices every 2 minutes
+LIVE_LOOP_END_HOUR = 15
+LIVE_LOOP_END_MINUTE = 15        # Stop live loop at 3:15 PM IST (within GitHub's 6h limit)
 
 ALERTS_HEADERS = [
     "date", "time_ist", "stage", "symbol", "prev_close", "day_open",
@@ -96,13 +98,29 @@ def append_csv_rows(filepath: str, headers: list[str], rows: list[dict]):
             writer.writerow(row)
 
 
+def git_sync_records(msg: str):
+    """Commits watchlist & CSV records mid-day when running in GitHub Actions."""
+    if os.getenv("GITHUB_ACTIONS", "").lower() != "true":
+        return
+    try:
+        subprocess.run(["git", "config", "user.name", "github-actions[bot]"], check=False)
+        subprocess.run(["git", "config", "user.email", "github-actions[bot]@users.noreply.github.com"], check=False)
+        subprocess.run(["git", "add", STATE_FILE, RECORDS_DIR], check=False)
+        diff = subprocess.run(["git", "diff", "--staged", "--quiet"])
+        if diff.returncode != 0:
+            subprocess.run(["git", "commit", "-m", msg], check=False)
+            subprocess.run(["git", "push"], check=False)
+    except Exception as e:
+        print(f"Git sync skipped: {e}")
+
+
 def send_telegram(message: str):
     """Sends Telegram alert if secrets are configured; always prints to console."""
-    print("\n" + message + "\n")
+    print("\n" + message + "\n", flush=True)
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat_id:
-        print("Note: TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not set. Printed to console only.")
+        print("Note: TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not set.", flush=True)
         return
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     try:
@@ -112,16 +130,17 @@ def send_telegram(message: str):
             timeout=15,
         )
         if r.status_code != 200:
-            print(f"Telegram API error {r.status_code}: {r.text}")
+            print(f"Telegram API error {r.status_code}: {r.text}", flush=True)
         else:
             res = r.json().get("result", {})
             chat_info = res.get("chat", {})
             print(
                 f"Telegram delivered OK -> msg_id={res.get('message_id')} "
-                f"chat={chat_info.get('username') or chat_info.get('title') or chat_info.get('id')}"
+                f"chat={chat_info.get('username') or chat_info.get('title') or chat_info.get('id')}",
+                flush=True,
             )
     except Exception as e:
-        print(f"Telegram error: {e}")
+        print(f"Telegram error: {e}", flush=True)
 
 
 def is_etf_symbol(sym: str) -> bool:
@@ -130,7 +149,6 @@ def is_etf_symbol(sym: str) -> bool:
 
 
 def _extract_symbols_from_json(obj, found: list[str]):
-    """Recursively extracts any 'nsecode' or 'symbol' fields from intercepted JSON."""
     if isinstance(obj, dict):
         for k, v in obj.items():
             if k.lower() in ("nsecode", "nse_code", "symbol") and isinstance(v, str):
@@ -148,9 +166,7 @@ def fetch_chartink_symbols() -> list[str]:
     """Opens CHARTINK_URL in headless Chromium (Playwright) — NO scan_clause needed."""
     scan_url = os.getenv("CHARTINK_URL", "").strip()
     if not scan_url:
-        raise RuntimeError(
-            "Missing CHARTINK_URL secret. Add your Chartink screener link to GitHub Secrets."
-        )
+        raise RuntimeError("Missing CHARTINK_URL secret.")
 
     intercepted_codes: list[str] = []
     dom_codes: list[str] = []
@@ -225,7 +241,6 @@ def fetch_chartink_symbols() -> list[str]:
                             }
                         }
                         if (foundInRow) continue;
-
                         const cells = Array.from(tr.querySelectorAll('td')).map(td => (td.innerText || '').trim());
                         for (const c of cells) {
                             if (/^[A-Z][A-Z0-9&-]{1,19}$/.test(c)) {
@@ -270,7 +285,8 @@ def fetch_chartink_symbols() -> list[str]:
 
     print(
         f"Chartink Playwright fetch complete: {len(symbols)} equity symbols "
-        f"(JSON hits={len(set(intercepted_codes))}, DOM hits={len(set(dom_codes))})."
+        f"(JSON hits={len(set(intercepted_codes))}, DOM hits={len(set(dom_codes))}).",
+        flush=True,
     )
     return symbols
 
@@ -364,7 +380,7 @@ def save_state(state: dict):
 
 
 # ==============================================================================
-# STEP 1 + STEP 2A: 9:20 AM CAPTURE & INSTANT IGNITION CHECK
+# STEP 1 + STEP 2A: 9:25 AM CAPTURE & INSTANT IGNITION CHECK (USES LIVE LTP!)
 # ==============================================================================
 def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
     now = now_ist()
@@ -377,7 +393,7 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
     if not raw_symbols:
         state = {"date": today_str, "captured_at": time_str, "alerts_sent": 0, "stocks": []}
         save_state(state)
-        print("Chartink returned 0 symbols.")
+        print("Chartink returned 0 symbols.", flush=True)
         return state
 
     yf_syms = [f"{s}.NS" for s in raw_symbols]
@@ -385,10 +401,14 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
         yf_syms, period="2mo", interval="1d", group_by="ticker",
         auto_adjust=True, threads=True, progress=False
     )
-    d5 = yf.download(
-        yf_syms, period="1d", interval="5m", group_by="ticker",
+    d1m = yf.download(
+        yf_syms, period="1d", interval="1m", group_by="ticker",
         auto_adjust=True, threads=True, progress=False
     )
+
+    # Fetch live Upstox LTP if token is configured
+    dummy_stocks = [{"symbol": s, "isin": isin_map.get(s, "")} for s in raw_symbols]
+    upstox_live = fetch_upstox_live(dummy_stocks)
 
     frozen_stocks = []
     universe_rows = []
@@ -398,8 +418,8 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
         yf_sym = f"{sym}.NS"
         try:
             df1 = extract_ticker_df(d1, yf_sym, len(yf_syms)).dropna(subset=["Close", "Volume"])
-            df5 = extract_ticker_df(d5, yf_sym, len(yf_syms)).dropna(subset=["Open", "High", "Low", "Close", "Volume"])
-            if len(df1) < 21 or df5.empty:
+            df1m = extract_ticker_df(d1m, yf_sym, len(yf_syms)).dropna(subset=["Open", "High", "Low", "Close", "Volume"])
+            if len(df1) < 21 or df1m.empty:
                 continue
 
             last_bar_date = df1.index[-1].strftime("%Y-%m-%d")
@@ -414,18 +434,25 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
 
             avg20d_cr = round((avg_vol_20d * prev_close) / 1e7, 2)
 
-            # First 3 five-minute bars = 9:15-9:30 AM opening window (9:25 AM candle close)
-            bars_925 = df5.iloc[:3]
-            day_open = float(bars_925["Open"].iloc[0])
-            price_925 = float(bars_925["Close"].iloc[-1])
-            high_925 = float(bars_925["High"].max())
-            low_925 = float(bars_925["Low"].min())
-            vol_10m = float(bars_925["Volume"].sum())
+            # Use ACTUAL LIVE LTP at capture time (not stale 9:20 AM candle!)
+            day_open = float(df1m["Open"].iloc[0])
+            yf_ltp = float(df1m["Close"].iloc[-1])
+            high_so_far = float(df1m["High"].max())
+            low_so_far = float(df1m["Low"].min())
+            vol_so_far = float(df1m["Volume"].sum())
+
+            if sym in upstox_live and upstox_live[sym]["price"] > 0:
+                live_ltp = upstox_live[sym]["price"]
+                vol_so_far = max(vol_so_far, float(upstox_live[sym]["volume"]))
+                high_so_far = max(high_so_far, live_ltp)
+                low_so_far = min(low_so_far, live_ltp)
+            else:
+                live_ltp = yf_ltp
 
             open_gap_pct = round(((day_open - prev_close) / prev_close) * 100, 2)
-            gain_at_925 = round(((price_925 - prev_close) / prev_close) * 100, 2)
-            vol10m_ratio = round(vol_10m / avg_vol_20d, 2)
-            clv_925 = round((price_925 - low_925) / (high_925 - low_925), 2) if high_925 > low_925 else 1.0
+            gain_now = round(((live_ltp - prev_close) / prev_close) * 100, 2)
+            vol_ratio = round(vol_so_far / avg_vol_20d, 2)
+            clv_now = round((live_ltp - low_so_far) / (high_so_far - low_so_far), 2) if high_so_far > low_so_far else 1.0
 
             passed_step1 = (avg20d_cr <= MAX_AVG_TURNOVER_20D_CR) and (open_gap_pct <= MAX_OPEN_GAP_PCT)
 
@@ -436,9 +463,9 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
                 "prev_close": round(prev_close, 2),
                 "day_open": round(day_open, 2),
                 "open_gap_pct": open_gap_pct,
-                "price_925": round(price_925, 2),
-                "high_925": round(high_925, 2),
-                "vol10m_ratio": vol10m_ratio,
+                "price_925": round(live_ltp, 2),
+                "high_925": round(high_so_far, 2),
+                "vol10m_ratio": vol_ratio,
                 "avg20d_cr": avg20d_cr,
                 "passed_step1": passed_step1,
             })
@@ -453,30 +480,33 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
                 "prev_close": round(prev_close, 2),
                 "day_open": round(day_open, 2),
                 "open_gap_pct": open_gap_pct,
-                "price_925": round(price_925, 2),
-                "high_925": round(high_925, 2),
+                "price_925": round(live_ltp, 2),
+                "high_925": round(high_so_far, 2),
                 "avg_vol_20d": int(avg_vol_20d),
                 "avg20d_cr": avg20d_cr,
-                "vol10m_ratio": vol10m_ratio,
+                "vol10m_ratio": vol_ratio,
                 "alerted_today": False,
                 "alerted_stage": "",
                 "alert_price": 0.0,
                 "alert_time": "",
+                "post_high": 0.0,
+                "post_low": 0.0,
                 "hit_5pct_notified": False,
+                "stop_notified": False,
             }
 
             if (
-                vol10m_ratio >= MIN_VOL_OPEN_RATIO
-                and MIN_GAIN_AT_925_PCT <= gain_at_925 <= MAX_GAIN_AT_925_PCT
-                and clv_925 >= 0.70
+                vol_ratio >= MIN_VOL_OPEN_RATIO
+                and MIN_GAIN_AT_925_PCT <= gain_now <= MAX_GAIN_AT_925_PCT
+                and clv_now >= 0.70
             ):
                 step2a_hits.append({
                     **entry,
-                    "alert_price": round(price_925, 2),
-                    "gain_pct": gain_at_925,
-                    "intraday_clv": clv_925,
-                    "day_vol": int(vol_10m),
-                    "day_vol_mult": round(vol_10m / avg_vol_20d, 2),
+                    "alert_price": round(live_ltp, 2),
+                    "gain_pct": gain_now,
+                    "intraday_clv": clv_now,
+                    "day_vol": int(vol_so_far),
+                    "day_vol_mult": vol_ratio,
                 })
 
             frozen_stocks.append(entry)
@@ -489,11 +519,16 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
     selected_2a = step2a_hits[:MAX_ALERTS_PER_DAY]
 
     alerted_map = {s["symbol"]: s["alert_price"] for s in selected_2a}
+    alert_ts = now.strftime("%Y-%m-%d %H:%M:%S")
     for s in frozen_stocks:
         if s["symbol"] in alerted_map:
+            apx = alerted_map[s["symbol"]]
             s["alerted_today"] = True
             s["alerted_stage"] = "STEP2A_925AM"
-            s["alert_price"] = alerted_map[s["symbol"]]
+            s["alert_price"] = apx
+            s["alert_time"] = alert_ts
+            s["post_high"] = apx   # Strictly initialized to alert_price (zero pre-alert contamination!)
+            s["post_low"] = apx
 
     state = {
         "date": today_str,
@@ -506,13 +541,14 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
     if selected_2a:
         alert_rows = []
         lines = [f"⚡ *CHARTINK 925 BLASTER — 9:25 AM IGNITION ({now.strftime('%I:%M %p IST')})*"]
-        lines.append(f"_Locked {len(frozen_stocks)} small/mid-caps | Tracking all day for +5% targets:_\n")
+        lines.append(f"_Recorded {len(frozen_stocks)} small/mid-caps | Live Entry Alerts:_\n")
         for idx, s in enumerate(selected_2a, 1):
             t5 = round(s["alert_price"] * (1 + TARGET_MILESTONE_PCT / 100.0), 2)
+            sl = round(s["alert_price"] * (1 + STOP_INVALIDATION_PCT / 100.0), 2)
             lines.append(
-                f"{idx}. *{s['symbol']}* — ₹{s['alert_price']} (*+{s['gain_pct']}%*)\n"
+                f"{idx}. *{s['symbol']}* — Live ₹{s['alert_price']} (*+{s['gain_pct']}%*)\n"
                 f"   • Open Vol: *{s['vol10m_ratio']}x* avg | Turnover: ₹{s['avg20d_cr']} Cr\n"
-                f"   • +5% Alert Target: ₹{t5} | Open Gap: {s['open_gap_pct']:+.1f}%"
+                f"   • +5% Target: ₹{t5} | -2.5% Stop: ₹{sl}"
             )
             alert_rows.append({
                 "date": today_str,
@@ -539,27 +575,28 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
         append_csv_rows(ALERTS_LOG_CSV, ALERTS_HEADERS, alert_rows)
         send_telegram("\n".join(lines))
     else:
-        print(f"[{time_str}] Step 1 locked {len(frozen_stocks)} stocks. 0 met Step 2A instant velocity.")
+        print(f"[{time_str}] Recorded {len(frozen_stocks)} stocks from 9:25 AM Chartink. 0 instant ignition hits.", flush=True)
 
+    git_sync_records("Recorded 9:25 AM watchlist & Step 2A alerts")
     return state
 
 
 # ==============================================================================
-# STEP 2B: GIVEN-ALERT TARGET CHECK + 9:25 AM WATCHLIST SUDDEN BLAST SCAN
+# STEP 2B: SINGLE LIVE POLL CYCLE (STRICT POST-ALERT TARGET/SL + SUDDEN BLAST)
 # ==============================================================================
-def run_step2b_intraday():
+def run_step2b_single_poll():
     now = now_ist()
     today_str = now.strftime("%Y-%m-%d")
     time_str = now.strftime("%H:%M:%S")
 
     state = load_today_state()
     if state is None:
-        print(f"[{time_str}] Today's 9:25 AM watchlist not initialized yet. Running Step 1 + 2A automatically...")
+        print(f"[{time_str}] Initializing today's 9:25 AM watchlist first...", flush=True)
         state = run_step1_and_step2a()
 
     stocks = state.get("stocks", [])
     if not stocks:
-        print(f"[{time_str}] Watchlist is empty.")
+        print(f"[{time_str}] Watchlist is empty.", flush=True)
         return
 
     upstox_quotes = fetch_upstox_live(stocks)
@@ -607,30 +644,22 @@ def run_step2b_intraday():
             if live_price <= 0 or meta["avg_vol_20d"] <= 0:
                 continue
 
-            # 1) Track GIVEN alerts ONLY for Target (+5%) or Stop/Invalidation (-2.5%) AFTER alert_time
+            # 1) Track ALREADY-ALERTED stocks strictly using live price AFTER alert_time
             if meta.get("alerted_today"):
                 entry_px = float(meta.get("alert_price") or meta.get("price_925") or 0)
                 if entry_px > 0:
-                    post_df = df
-                    alert_ts_str = meta.get("alert_time", "")
-                    if alert_ts_str:
-                        try:
-                            alert_dt_ist = datetime.strptime(alert_ts_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)
-                            idx_ist = df.index.tz_convert(IST) if df.index.tzinfo else df.index.tz_localize("UTC").tz_convert(IST)
-                            mask = idx_ist >= alert_dt_ist
-                            if mask.any():
-                                post_df = df.loc[mask]
-                        except Exception:
-                            post_df = df
+                    prev_post_high = float(meta.get("post_high") or entry_px)
+                    prev_post_low = float(meta.get("post_low") or entry_px)
+                    post_high = max(prev_post_high, live_price)
+                    post_low = min(prev_post_low, live_price)
+                    meta["post_high"] = round(post_high, 2)
+                    meta["post_low"] = round(post_low, 2)
 
-                    post_high = max(float(post_df["High"].max()), live_price)
-                    post_low = min(float(post_df["Low"].min()), live_price)
-
-                    peak_pct = round(((post_high - entry_px) / entry_px) * 100, 2)
                     live_pct = round(((live_price - entry_px) / entry_px) * 100, 2)
+                    peak_pct = round(((post_high - entry_px) / entry_px) * 100, 2)
                     low_pct = round(((post_low - entry_px) / entry_px) * 100, 2)
 
-                    if not meta.get("hit_5pct_notified") and (peak_pct >= TARGET_MILESTONE_PCT or live_pct >= TARGET_MILESTONE_PCT):
+                    if not meta.get("hit_5pct_notified") and live_pct >= TARGET_MILESTONE_PCT:
                         meta["hit_5pct_notified"] = True
                         target_hits.append({
                             "symbol": sym,
@@ -639,7 +668,7 @@ def run_step2b_intraday():
                             "peak_pct": peak_pct,
                             "live_pct": live_pct,
                         })
-                    elif not meta.get("stop_notified") and (low_pct <= STOP_INVALIDATION_PCT or live_pct <= STOP_INVALIDATION_PCT):
+                    elif not meta.get("stop_notified") and live_pct <= STOP_INVALIDATION_PCT:
                         meta["stop_notified"] = True
                         stop_hits.append({
                             "symbol": sym,
@@ -650,7 +679,7 @@ def run_step2b_intraday():
                         })
                 continue
 
-            # 2) Check 9:25 AM watchlist stocks for a SUDDEN VOLUME BLAST good to buy
+            # 2) Check remaining 9:25 AM watchlist stocks for a SUDDEN BREAKOUT
             if remaining_blast_slots > 0:
                 prev_close = meta["prev_close"]
                 gain_pct = round(((live_price - prev_close) / prev_close) * 100, 2)
@@ -683,19 +712,19 @@ def run_step2b_intraday():
         state_changed = True
         lines = [f"🎯 *CHARTINK 925 BLASTER — TARGET HIT (+5%) ({now.strftime('%I:%M %p IST')})*"]
         if mention_line:
-            lines.append(f"{mention_line}Alert target reached:\n")
+            lines.append(f"{mention_line}Target reached:")
         for t in target_hits:
             lines.append(
-                f"• *{t['symbol']}* — ₹{t['live_price']} (Entry ₹{t['entry_px']}) | Peak *+{t['peak_pct']}%* (Now {t['live_pct']:+.2f}%)"
+                f"• *{t['symbol']}* — Live ₹{t['live_price']} (Entry ₹{t['entry_px']}) | Gain *+{t['live_pct']}%*"
             )
         send_telegram("\n".join(lines))
 
     if stop_hits:
         state_changed = True
-        lines = [f"⚠️ *CHARTINK 925 BLASTER — STOP / INVALIDATION (-2.5%) ({now.strftime('%I:%M %p IST')})*"]
+        lines = [f"⚠️ *CHARTINK 925 BLASTER — STOP LOSS HIT (-2.5%) ({now.strftime('%I:%M %p IST')})*"]
         for s_hit in stop_hits:
             lines.append(
-                f"• *{s_hit['symbol']}* — ₹{s_hit['live_price']} (Entry ₹{s_hit['entry_px']}) | Low *{s_hit['low_pct']}%* (Now {s_hit['live_pct']:+.2f}%)"
+                f"• *{s_hit['symbol']}* — Live ₹{s_hit['live_price']} (Entry ₹{s_hit['entry_px']}) | Move *{s_hit['live_pct']}%*"
             )
         send_telegram("\n".join(lines))
 
@@ -705,23 +734,28 @@ def run_step2b_intraday():
         selected_blasts = sudden_blasts[:remaining_blast_slots]
 
         alerted_map = {s["symbol"]: s["alert_price"] for s in selected_blasts}
+        alert_ts = now.strftime("%Y-%m-%d %H:%M:%S")
         for s in state["stocks"]:
             if s["symbol"] in alerted_map:
+                apx = alerted_map[s["symbol"]]
                 s["alerted_today"] = True
                 s["alerted_stage"] = "STEP2B_BLAST"
-                s["alert_price"] = alerted_map[s["symbol"]]
+                s["alert_price"] = apx
+                s["alert_time"] = alert_ts
+                s["post_high"] = apx
+                s["post_low"] = apx
                 s["hit_5pct_notified"] = False
                 s["stop_notified"] = False
         state["alerts_sent"] = alerts_sent_today + len(selected_blasts)
 
         alert_rows = []
-        lines = [f"💥 *CHARTINK 925 BLASTER — SUDDEN BLAST ({now.strftime('%I:%M %p IST')})*"]
-        lines.append("_9:25 AM watchlist stock suddenly blasted with volume & strength:_\n")
+        lines = [f"💥 *CHARTINK 925 BLASTER — SUDDEN BREAKOUT ({now.strftime('%I:%M %p IST')})*"]
+        lines.append("_Recorded 9:25 AM stock broke out with volume & strength:_\n")
         for idx, s in enumerate(selected_blasts, 1):
             t5 = round(s["alert_price"] * (1 + TARGET_MILESTONE_PCT / 100.0), 2)
             sl = round(s["alert_price"] * (1 + STOP_INVALIDATION_PCT / 100.0), 2)
             lines.append(
-                f"{idx}. *{s['symbol']}* — ₹{s['alert_price']} (*+{s['gain_pct']}%*) | CLV: {s['intraday_clv']}\n"
+                f"{idx}. *{s['symbol']}* — Live ₹{s['alert_price']} (*+{s['gain_pct']}%*) | CLV: {s['intraday_clv']}\n"
                 f"   • 15m Blast Vol: *{s['candle_15m_vel']}x* avg | Broke > ₹{s['high_925']}\n"
                 f"   • +5% Target: ₹{t5} | -2.5% Stop: ₹{sl}"
             )
@@ -750,10 +784,35 @@ def run_step2b_intraday():
         append_csv_rows(ALERTS_LOG_CSV, ALERTS_HEADERS, alert_rows)
         send_telegram("\n".join(lines))
 
+    save_state(state)
     if state_changed:
-        save_state(state)
+        git_sync_records(f"Live update at {time_str} IST")
     else:
-        print(f"[{time_str}] Check complete: no target/stop hit and no sudden 9:25 AM blast.")
+        print(f"[{time_str}] Live poll OK: monitoring {len(stocks)} stocks (no new breakout/target/SL).", flush=True)
+
+
+# ==============================================================================
+# CONTINUOUS LIVE LOOP (9:25 AM -> 3:15 PM IST, CHECKS EVERY 2 MINUTES)
+# ==============================================================================
+def run_live_session():
+    print(f"[{now_ist().strftime('%H:%M:%S')}] Starting CHARTINK 925 BLASTER continuous live session...", flush=True)
+    # 1) Initialize today's 9:25 AM watchlist if not already recorded
+    if load_today_state() is None:
+        run_step1_and_step2a()
+
+    # 2) Stay running live until 3:15 PM IST
+    while True:
+        now = now_ist()
+        if (now.hour > LIVE_LOOP_END_HOUR) or (now.hour == LIVE_LOOP_END_HOUR and now.minute >= LIVE_LOOP_END_MINUTE):
+            print(f"[{now.strftime('%H:%M:%S')}] Reached 3:15 PM IST. Ending live loop cleanly.", flush=True)
+            break
+
+        try:
+            run_step2b_single_poll()
+        except Exception as e:
+            print(f"[{now.strftime('%H:%M:%S')}] Poll warning (will retry in {POLL_INTERVAL_SECONDS}s): {e}", flush=True)
+
+        time.sleep(POLL_INTERVAL_SECONDS)
 
 
 # ==============================================================================
@@ -764,7 +823,7 @@ def run_step3_audit():
     today_str = now.strftime("%Y-%m-%d")
     state = load_today_state()
     if not state or not state.get("stocks"):
-        print("No watchlist recorded today.")
+        print("No watchlist recorded today.", flush=True)
         return
 
     stocks = state["stocks"]
@@ -853,7 +912,7 @@ def run_step3_audit():
 
     winners.sort(key=lambda x: x[1], reverse=True)
     if winners:
-        lines.append("*All Morning Stocks Moving >= +5%:*")
+        lines.append("*All 9:25 AM Stocks Moving >= +5%:*")
         for sym, gh, gc, stg in winners:
             tag = f"✅ {stg}" if stg else "⚪ Missed"
             lines.append(f"• *{sym}*: High +{gh}% | Close {gc:+.2f}% ({tag})")
@@ -861,47 +920,46 @@ def run_step3_audit():
         lines.append(f"_0 of {len(stocks)} morning stocks gained >= 5% today._")
 
     send_telegram("\n".join(lines))
+    git_sync_records(f"EOD Audit {today_str}")
 
 
 def run_health_check():
     now = now_ist()
     scan_url = os.getenv("CHARTINK_URL", "").strip()
     has_tg = bool(os.getenv("TELEGRAM_BOT_TOKEN", "").strip() and os.getenv("TELEGRAM_CHAT_ID", "").strip())
-    print(f"[{now.isoformat()}] CHARTINK 925 BLASTER — Health Check:")
-    print(f"  - CHARTINK_URL Secret Present: {bool(scan_url)}")
-    print(f"  - Telegram Secrets Present   : {has_tg}")
+    print(f"[{now.isoformat()}] CHARTINK 925 BLASTER — Health Check:", flush=True)
+    print(f"  - CHARTINK_URL Secret Present: {bool(scan_url)}", flush=True)
+    print(f"  - Telegram Secrets Present   : {has_tg}", flush=True)
     if scan_url:
         try:
             syms = fetch_chartink_symbols()
-            print(f"  - Live Chartink Playwright Scrape OK ({len(syms)} symbols): {syms[:10]}")
+            print(f"  - Live Chartink Playwright Scrape OK ({len(syms)} symbols): {syms[:10]}", flush=True)
         except Exception as e:
-            print(f"  - Chartink Scrape Warning: {e}")
+            print(f"  - Chartink Scrape Warning: {e}", flush=True)
 
 
 def run_auto_by_ist():
-    """Single-command router: executes the right phase automatically based on IST time."""
     now = now_ist()
-    mins_since_midnight = now.hour * 60 + now.minute
-
-    if mins_since_midnight < 9 * 60 + 35:
-        run_step1_and_step2a()
-    elif mins_since_midnight >= 15 * 60 + 30:
+    mins = now.hour * 60 + now.minute
+    if mins >= 15 * 60 + 30:
         run_step3_audit()
     else:
-        run_step2b_intraday()
+        run_live_session()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=["auto", "morning925", "intraday", "audit", "check"], default="auto")
+    parser.add_argument("--mode", choices=["auto", "live", "morning925", "intraday", "audit", "check"], default="auto")
     args = parser.parse_args()
 
-    if args.mode == "auto":
+    if args.mode in ("auto",):
         run_auto_by_ist()
+    elif args.mode == "live":
+        run_live_session()
     elif args.mode == "morning925":
         run_step1_and_step2a()
     elif args.mode == "intraday":
-        run_step2b_intraday()
+        run_step2b_single_poll()
     elif args.mode == "audit":
         run_step3_audit()
     else:
