@@ -348,26 +348,69 @@ def _parse_chartink_timestamp(ts) -> datetime | None:
     return None
 
 
+CHARTINK_META_WORDS = {
+    "SMALLCAP", "MIDCAP", "LARGECAP", "MICROCAP", "MEGACAP",
+    "ENERGY", "SERVICES", "INDUSTRIALS", "FINANCIALS", "TEXTILES",
+    "FMCG", "REALTY", "MEDIA", "BANK", "BANKS", "MISCELLANEOUS",
+    "HEALTHCARE", "CHEMICALS", "METALS", "AUTO", "INDICES", "INDEX",
+    "TELECOM", "IT", "UTILITIES", "MATERIALS", "INFRASTRUCTURE",
+    "PHARMA", "CEMENT", "POWER", "DEFENCE", "CO-WORKING", "RETAIL",
+    "CONSUMER", "CAPITAL", "COMMODITIES", "DIVERSIFIED", "NA", "N/A",
+}
+
+
 def _extract_tickers_from_backtest_bucket(bucket) -> list[str]:
     """
     Extracts clean NSE equity tickers from a single Chartink backtest bucket.
-    Handles ["SYM1", 123.4, "SYM2", 56.7], ["SYM1", "SYM2"], or [{"nsecode": "SYM1"}].
+    Handles Chartink's [SYM, price, Marketcap, Sector, ...] stride cleanly so
+    metadata labels like SMALLCAP / MIDCAP / ENERGY / SERVICES are never mixed in.
     """
     out = []
-    if isinstance(bucket, list):
+    if not isinstance(bucket, list) or not bucket:
+        return out
+
+    # Format 1: List of dicts [{"nsecode": "SYM1", ...}]
+    if isinstance(bucket[0], dict):
         for item in bucket:
-            if isinstance(item, str):
-                code = item.strip().upper()
-                if re.fullmatch(r"[A-Z][A-Z0-9&-]{1,19}", code) and not is_etf_symbol(code):
-                    out.append(code)
-            elif isinstance(item, dict):
+            if isinstance(item, dict):
                 for k in ("nsecode", "nse_code", "symbol", "stock"):
                     v = item.get(k)
                     if isinstance(v, str):
                         code = v.strip().upper()
-                        if re.fullmatch(r"[A-Z][A-Z0-9&-]{1,19}", code) and not is_etf_symbol(code):
+                        if (
+                            re.fullmatch(r"[A-Z][A-Z0-9&-]{1,19}", code)
+                            and code not in CHARTINK_META_WORDS
+                            and not is_etf_symbol(code)
+                        ):
                             out.append(code)
                         break
+        return out
+
+    # Format 2: Flat list with numeric prices right after each ticker: ["BEPL", 123.4, "Smallcap", "Chemicals", ...]
+    has_numbers = any(isinstance(x, (int, float)) for x in bucket)
+    if has_numbers:
+        for i, item in enumerate(bucket):
+            if isinstance(item, str) and i + 1 < len(bucket) and isinstance(bucket[i + 1], (int, float)):
+                code = item.strip().upper()
+                if (
+                    re.fullmatch(r"[A-Z][A-Z0-9&-]{1,19}", code)
+                    and code not in CHARTINK_META_WORDS
+                    and not is_etf_symbol(code)
+                ):
+                    out.append(code)
+        if out:
+            return out
+
+    # Format 3: Plain list of ticker strings (fallback with metadata word filter)
+    for item in bucket:
+        if isinstance(item, str):
+            code = item.strip().upper()
+            if (
+                re.fullmatch(r"[A-Z][A-Z0-9&-]{1,19}", code)
+                and code not in CHARTINK_META_WORDS
+                and not is_etf_symbol(code)
+            ):
+                out.append(code)
     return out
 
 
