@@ -1517,13 +1517,14 @@ def run_health_check():
     now = now_ist()
     scan_url = os.getenv("CHARTINK_URL", "").strip()
     has_tg = bool(os.getenv("TELEGRAM_BOT_TOKEN", "").strip() and os.getenv("TELEGRAM_CHAT_ID", "").strip())
-    print(f"[{now.isoformat()}] CHARTINK 925 BLASTER — Health Check:", flush=True)
+    print(f"[{now.isoformat()}] CHARTINK 925 BLASTER (v7.3) — Health Check:", flush=True)
     print(f"  - CHARTINK_URL Secret Present: {bool(scan_url)}", flush=True)
     print(f"  - Telegram Secrets Present   : {has_tg}", flush=True)
     if scan_url:
         try:
             bt_label, bt_syms = fetch_chartink_backtest_925(allow_latest_925=True)
-            print(f"  - Backtest 9:25 AM Scrape OK [{bt_label}] ({len(bt_syms)} symbols): {bt_syms[:12]}", flush=True)
+            bt_sorted = sorted(bt_syms)
+            print(f"  - Backtest 9:25 AM Scrape OK [{bt_label}] ({len(bt_sorted)} symbols): {bt_sorted}", flush=True)
         except Exception as e:
             print(f"  - Backtest Scrape Warning: {e}", flush=True)
         try:
