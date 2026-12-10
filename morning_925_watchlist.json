@@ -19,8 +19,8 @@
       "alerted_stage": "STEP2A_925AM",
       "alert_price": 460.35,
       "alert_time": "2026-12-10 09:31:48",
-      "post_high": 462.8,
-      "post_low": 460.35,
+      "post_high": 467.25,
+      "post_low": 459.3,
       "hit_5pct_notified": false,
       "stop_notified": false
     },
@@ -83,9 +83,9 @@
       "alert_price": 518.45,
       "alert_time": "2026-12-10 09:31:48",
       "post_high": 519.45,
-      "post_low": 515.3,
+      "post_low": 505.15,
       "hit_5pct_notified": false,
-      "stop_notified": false
+      "stop_notified": true
     },
     {
       "symbol": "SPORTKING",
@@ -124,7 +124,7 @@
       "alerted_stage": "STEP2A_925AM",
       "alert_price": 259.21,
       "alert_time": "2026-12-10 09:31:48",
-      "post_high": 273.81,
+      "post_high": 288.4,
       "post_low": 259.21,
       "hit_5pct_notified": true,
       "stop_notified": false
