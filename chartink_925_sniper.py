@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import pandas as pd
 import requests
@@ -35,9 +36,12 @@ MIN_PRICE = 20.0                 # Skip sub-₹20 penny stocks
 MAX_OPEN_GAP_PCT = 6.0           # Raised from 3% -> keeps gap-and-dip runners (IVALUE +4.75%, QUICKHEAL +3.11%)
 
 # Step 2A: Instant 9:25 AM Ignition Filter
-MIN_VOL_OPEN_RATIO = 0.40        # First 10-15m vol >= 0.40x full-day avg (caught 4/5 winners: IVALUE 0.66x, QUICKHEAL 2.45x, NIITLTD 7.58x, ZENTEC 0.46x)
+MIN_VOL_OPEN_RATIO = 0.40        # First 10-15m vol >= 0.40x full-day avg (kept at 0.40x — catches early winners like IVALUE/GOLDTECH/ZENTEC)
 MIN_GAIN_AT_925_PCT = 2.0        # Up at least +2.0% at 9:25 AM
 MAX_GAIN_AT_925_PCT = 11.0       # Avoid chasing stocks already near +20% UC
+GAP_EXHAUSTION_MIN_GAP = 3.0     # When open_gap >= 3.0%, apply tighter blow-off guard
+GAP_EXHAUSTION_MAX_GAIN = 8.5    # Skip gap-up stocks already > +8.5% (blocks climax tops like KOLTEPATIL)
+GAP_EXHAUSTION_MAX_VOL = 10.0    # Skip gap-up stocks with > 10x opening blow-off volume
 
 # Step 2B: Intraday Sudden Breakout Filter (on recorded 9:25 AM stocks, until 2:00 PM IST)
 SUDDEN_BLAST_15M_VEL = 0.65      # Sudden 15m volume burst >= 0.65x full-day 20D avg vol
@@ -59,35 +63,48 @@ BACKTEST_POLL_DEADLINE_MINUTE = 35
 TARGET_BACKTEST_HOUR = 9
 TARGET_BACKTEST_MINUTE = 25
 
+# Angle 1-3: Live Order-Book Microstructure & UC Conviction Guardrails (active when Upstox quote is available)
+MIN_LTP_VS_ATP_PCT = 0.0         # LTP must be >= ATP (VWAP) — buyers paying above average cost
+MIN_BID_ASK_RATIO = 1.25         # Total buy qty >= 1.25x total sell qty (blocks heavy sell walls)
+MIN_ROOM_TO_UC_PCT = 5.0         # At least 5% room left to upper circuit (skips 5% band & already-locked stocks)
+
 # Target & Stop-Loss Tracking (Strictly POST-ALERT live price tracking)
 TARGET_MILESTONE_PCT = 5.0       # +5.0% from exact live alert_price
 STOP_INVALIDATION_PCT = -2.5     # -2.5% from exact live alert_price
-MAX_ALERTS_PER_DAY = 5           # Cap total live buy alerts per day
+MAX_ALERTS_PER_DAY = 3           # Show #1 TOP UC PICK + up to 2 comparison picks (flip STRICT_TOP_1_ONLY = True for strictly 1)
+STRICT_TOP_1_ONLY = False        # Set True once 5-day microstructure CSV audit locks in the #1 UC formula
 
-# Live Loop Settings (Starts ~9:12 AM, waits for 9:25 AM, runs until 3:05 PM IST -> safe under GitHub's 6h limit)
+# Live Loop Settings (Starts ~9:12 AM, waits for 9:25 AM, runs until 3:00 PM IST -> clean exit before 350m job timeout)
 POLL_INTERVAL_SECONDS = 120      # Check live prices every 2 minutes
 LIVE_LOOP_END_HOUR = 15
-LIVE_LOOP_END_MINUTE = 5         # Stop live loop at 3:05 PM IST (5h 53m max runtime)
+LIVE_LOOP_END_MINUTE = 0         # Stop live loop cleanly at 3:00 PM IST
 
 ALERTS_HEADERS = [
-    "date", "time_ist", "stage", "symbol", "prev_close", "day_open",
+    "date", "time_ist", "stage", "rank_tag", "symbol", "prev_close", "day_open",
     "open_gap_pct", "high_925", "alert_price", "gain_pct", "vol10m_ratio",
     "candle_15m_vel", "day_vol_mult", "intraday_clv", "avg20d_cr",
+    "atp", "ltp_vs_atp_pct", "total_buy_qty", "total_sell_qty", "bid_ask_ratio",
+    "ask_delta_pct", "uc_limit", "room_to_uc_pct", "float_shares",
+    "float_traded_pct", "ret_5d_pct", "dist_52w_high_pct", "uc_score",
     "eod_high", "eod_close", "max_gain_from_alert_pct",
     "close_pnl_from_alert_pct", "status",
 ]
 
 AUDIT_HEADERS = [
     "date", "symbol", "prev_close", "price_925", "high_925",
-    "vol10m_ratio", "avg20d_cr", "day_high", "day_close",
+    "vol10m_ratio", "avg20d_cr", "atp", "ltp_vs_atp_pct", "bid_ask_ratio",
+    "float_traded_pct", "ret_5d_pct", "dist_52w_high_pct", "room_to_uc_pct",
+    "uc_score", "day_high", "day_close",
     "gain_from_925_to_high_pct", "gain_from_925_to_close_pct",
     "alerted_stage",
 ]
 
 UNIVERSE_HEADERS = [
     "date", "captured_time_ist", "symbol", "prev_close", "day_open",
-    "open_gap_pct", "price_925", "high_925", "vol10m_ratio",
-    "avg20d_cr", "passed_step1",
+    "open_gap_pct", "price_925", "high_925", "vol10m_ratio", "avg20d_cr",
+    "atp", "ltp_vs_atp_pct", "total_buy_qty", "total_sell_qty", "bid_ask_ratio",
+    "uc_limit", "room_to_uc_pct", "float_shares", "float_traded_pct",
+    "ret_5d_pct", "dist_52w_high_pct", "uc_score", "passed_step1",
 ]
 
 
@@ -103,6 +120,22 @@ def append_csv_rows(filepath: str, headers: list[str], rows: list[dict]):
     if not rows:
         return
     ensure_records_dir()
+    file_exists = os.path.exists(filepath) and os.path.getsize(filepath) > 0
+    if file_exists:
+        try:
+            with open(filepath, "r", newline="", encoding="utf-8") as rf:
+                reader = csv.DictReader(rf)
+                existing_fields = reader.fieldnames or []
+                if existing_fields != headers:
+                    existing_rows = list(reader)
+                    with open(filepath, "w", newline="", encoding="utf-8") as wf:
+                        writer = csv.DictWriter(wf, fieldnames=headers, extrasaction="ignore")
+                        writer.writeheader()
+                        for r in existing_rows:
+                            writer.writerow(r)
+        except Exception as e:
+            print(f"CSV schema migration warning for {filepath}: {e}", flush=True)
+
     file_exists = os.path.exists(filepath) and os.path.getsize(filepath) > 0
     with open(filepath, "a", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=headers, extrasaction="ignore")
@@ -670,36 +703,179 @@ def fetch_isin_map() -> dict[str, str]:
 
 
 def fetch_upstox_live(stocks: list[dict]) -> dict[str, dict]:
+    """
+    Fetches live NSE quotes + order-book microstructure from Upstox v2 API:
+    last_price, volume, average_price (ATP), total_buy_quantity, total_sell_quantity,
+    upper_circuit_limit, lower_circuit_limit. Batches in chunks of 50 keys.
+    """
     token = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
     if not token:
         return {}
 
-    keys = [f"NSE_EQ|{s['isin']}" for s in stocks if s.get("isin")]
+    keys = list(dict.fromkeys(f"NSE_EQ|{s['isin']}" for s in stocks if s.get("isin")))
     if not keys:
         return {}
 
     headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
-    try:
-        resp = requests.get(
-            UPSTOX_QUOTE_URL,
-            headers=headers,
-            params={"instrument_key": ",".join(keys)},
-            timeout=15,
-        )
-        if resp.status_code != 200:
-            return {}
-        raw = resp.json().get("data", {})
-        result = {}
-        for _, quote in raw.items():
-            sym = str(quote.get("symbol", "")).strip().upper()
-            if sym:
+    result: dict[str, dict] = {}
+
+    for i in range(0, len(keys), 50):
+        chunk = keys[i : i + 50]
+        try:
+            resp = requests.get(
+                UPSTOX_QUOTE_URL,
+                headers=headers,
+                params={"instrument_key": ",".join(chunk)},
+                timeout=15,
+            )
+            if resp.status_code != 200:
+                print(f"Upstox API HTTP {resp.status_code}: {resp.text[:160]}", flush=True)
+                continue
+            raw = resp.json().get("data", {})
+            for _, quote in raw.items():
+                sym = str(quote.get("symbol", "")).strip().upper()
+                if not sym:
+                    continue
                 result[sym] = {
-                    "price": float(quote.get("last_price", 0)),
-                    "volume": int(quote.get("volume", 0)),
+                    "price": float(quote.get("last_price") or 0.0),
+                    "volume": int(quote.get("volume") or 0),
+                    "atp": float(quote.get("average_price") or 0.0),
+                    "buy_qty": int(quote.get("total_buy_quantity") or 0),
+                    "sell_qty": int(quote.get("total_sell_quantity") or 0),
+                    "uc_limit": float(quote.get("upper_circuit_limit") or 0.0),
+                    "lc_limit": float(quote.get("lower_circuit_limit") or 0.0),
                 }
-        return result
-    except Exception:
+        except Exception as e:
+            print(f"Upstox batch warning: {e}", flush=True)
+            continue
+
+    return result
+
+
+def fetch_float_shares_map(symbols: list[str]) -> dict[str, int]:
+    """Fetches free-float shares (fallback: sharesOutstanding) in parallel via yfinance."""
+    if not symbols:
         return {}
+
+    def _one(sym: str) -> tuple[str, int]:
+        try:
+            t = yf.Ticker(f"{sym}.NS")
+            info = t.info or {}
+            fs = info.get("floatShares") or info.get("sharesOutstanding") or 0
+            if not fs:
+                fi = getattr(t, "fast_info", None)
+                if fi is not None:
+                    fs = getattr(fi, "shares", 0) or 0
+            return sym, int(fs) if fs and fs > 0 else 0
+        except Exception:
+            return sym, 0
+
+    out: dict[str, int] = {}
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        for sym, fs in ex.map(_one, symbols):
+            out[sym] = fs
+    return out
+
+
+def compute_microstructure(
+    live_price: float,
+    vol_so_far: float,
+    upstox_q: dict | None,
+    float_shares: int,
+) -> dict:
+    """Computes ATP spread, Bid/Ask ratio, Room-to-UC %, and Float Absorption %."""
+    atp = 0.0
+    ltp_vs_atp_pct = 0.0
+    buy_qty = 0
+    sell_qty = 0
+    bid_ask_ratio = 0.0
+    uc_limit = 0.0
+    room_to_uc_pct = 0.0
+    has_upstox = False
+
+    if upstox_q and upstox_q.get("price", 0) > 0:
+        has_upstox = True
+        atp = round(float(upstox_q.get("atp") or 0.0), 2)
+        buy_qty = int(upstox_q.get("buy_qty") or 0)
+        sell_qty = int(upstox_q.get("sell_qty") or 0)
+        uc_limit = round(float(upstox_q.get("uc_limit") or 0.0), 2)
+
+        if atp > 0:
+            ltp_vs_atp_pct = round(((live_price - atp) / atp) * 100.0, 2)
+        if sell_qty > 0:
+            bid_ask_ratio = round(buy_qty / sell_qty, 2)
+        elif buy_qty > 0:
+            bid_ask_ratio = 99.0  # Zero sellers / circuit lock
+        if uc_limit > 0 and live_price > 0:
+            room_to_uc_pct = round(((uc_limit - live_price) / live_price) * 100.0, 2)
+
+    float_traded_pct = round((vol_so_far / float_shares) * 100.0, 3) if float_shares > 0 else 0.0
+
+    return {
+        "has_upstox": has_upstox,
+        "atp": atp,
+        "ltp_vs_atp_pct": ltp_vs_atp_pct,
+        "total_buy_qty": buy_qty,
+        "total_sell_qty": sell_qty,
+        "bid_ask_ratio": bid_ask_ratio,
+        "uc_limit": uc_limit,
+        "room_to_uc_pct": room_to_uc_pct,
+        "float_shares": int(float_shares),
+        "float_traded_pct": float_traded_pct,
+    }
+
+
+def compute_uc_conviction_score(
+    vol_ratio: float,
+    clv_now: float,
+    ret_5d_pct: float,
+    dist_52w_high_pct: float,
+    micro: dict,
+    ask_delta_pct: float = 0.0,
+) -> float:
+    """
+    Multi-angle Upper-Circuit Conviction Score (higher = cleaner UC lock potential):
+      - Angle 1 (Order Book): Bid/Ask Ratio (only credited when LTP >= ATP & CLV >= 0.70) + LTP above ATP + Ask Shrinkage
+      - Angle 2 (Supply Vacuum): Float Absorption % + Opening Volume Velocity + Fresh 5D Base Bonus
+      - Angle 3 (Overhead Airspace): Distance below 52W high + Room left to UC
+    """
+    score = 0.0
+
+    # Angle 1: Live Order-Book Absorption (anti-spoof: only credit Bid/Ask when price holds above ATP)
+    if micro.get("has_upstox"):
+        ltp_atp = micro.get("ltp_vs_atp_pct", 0.0)
+        ba = micro.get("bid_ask_ratio", 0.0)
+        if ltp_atp >= 0.0:
+            score += min(ltp_atp, 5.0) * 4.0  # up to +20 pts
+            if clv_now >= 0.70:
+                score += min(ba, 5.0) * 6.0   # up to +30 pts
+        else:
+            score -= 15.0  # trading below average traded price = trapped buyers
+        if ask_delta_pct <= -15.0 and clv_now >= 0.75:
+            score += 8.0   # sellers pulling asks while price holds high
+
+    # Angle 2: Supply Vacuum (Float Absorption + Volume Velocity + Fresh Base)
+    ft = micro.get("float_traded_pct", 0.0)
+    score += min(ft, 5.0) * 4.0               # up to +20 pts
+    score += min(vol_ratio, 4.0) * 5.0        # up to +20 pts (capped so climax spikes don't dominate)
+    score += max(0.0, (clv_now - 0.65)) * 20.0  # up to +7 pts
+
+    if ret_5d_pct <= 8.0:
+        score += 10.0                         # fresh quiet base (HPL style)
+    elif ret_5d_pct > 15.0:
+        score -= 12.0                         # already rallied hard over 5 days (KOLTEPATIL style)
+
+    # Angle 3: Overhead Airspace (52W High room + UC band room)
+    if dist_52w_high_pct >= 15.0:
+        score += 8.0
+    elif dist_52w_high_pct < 6.0:
+        score -= 8.0
+
+    room_uc = micro.get("room_to_uc_pct", 0.0)
+    if micro.get("has_upstox") and room_uc >= 8.0:
+        score += 6.0
+
+    return round(score, 1)
 
 
 def extract_ticker_df(data: pd.DataFrame, yf_sym: str, total_syms: int) -> pd.DataFrame:
@@ -751,7 +927,7 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
 
     yf_syms = [f"{s}.NS" for s in raw_symbols]
     d1 = yf.download(
-        yf_syms, period="2mo", interval="1d", group_by="ticker",
+        yf_syms, period="1y", interval="1d", group_by="ticker",
         auto_adjust=True, threads=True, progress=False
     )
     d1m = yf.download(
@@ -759,9 +935,10 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
         auto_adjust=True, threads=True, progress=False
     )
 
-    # Fetch live Upstox LTP if token is configured
+    # Fetch live Upstox quotes (LTP + ATP + Bid/Ask + UC limit) & free-float shares
     dummy_stocks = [{"symbol": s, "isin": isin_map.get(s, "")} for s in raw_symbols]
     upstox_live = fetch_upstox_live(dummy_stocks)
+    float_map = fetch_float_shares_map(raw_symbols)
 
     frozen_stocks = []
     universe_rows = []
@@ -787,6 +964,11 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
 
             avg20d_cr = round((avg_vol_20d * prev_close) / 1e7, 2)
 
+            # Angle 2 & 3 historical context: prior 5-day return & distance below 52W high
+            close_5d_ago = float(hist_df["Close"].iloc[-6]) if len(hist_df) >= 6 else float(hist_df["Close"].iloc[0])
+            ret_5d_pct = round(((prev_close - close_5d_ago) / close_5d_ago) * 100.0, 2) if close_5d_ago > 0 else 0.0
+            high_52w = float(hist_df["High"].max()) if "High" in hist_df.columns else prev_close
+
             # Use ACTUAL LIVE LTP at capture time (not stale 9:20 AM candle!)
             day_open = float(df1m["Open"].iloc[0])
             yf_ltp = float(df1m["Close"].iloc[-1])
@@ -794,9 +976,10 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
             low_so_far = float(df1m["Low"].min())
             vol_so_far = float(df1m["Volume"].sum())
 
-            if sym in upstox_live and upstox_live[sym]["price"] > 0:
-                live_ltp = upstox_live[sym]["price"]
-                vol_so_far = max(vol_so_far, float(upstox_live[sym]["volume"]))
+            uq = upstox_live.get(sym)
+            if uq and uq["price"] > 0:
+                live_ltp = uq["price"]
+                vol_so_far = max(vol_so_far, float(uq["volume"]))
                 high_so_far = max(high_so_far, live_ltp)
                 low_so_far = min(low_so_far, live_ltp)
             else:
@@ -806,6 +989,10 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
             gain_now = round(((live_ltp - prev_close) / prev_close) * 100, 2)
             vol_ratio = round(vol_so_far / avg_vol_20d, 2)
             clv_now = round((live_ltp - low_so_far) / (high_so_far - low_so_far), 2) if high_so_far > low_so_far else 1.0
+            dist_52w_high_pct = round(((high_52w - live_ltp) / high_52w) * 100.0, 2) if high_52w > 0 else 0.0
+
+            micro = compute_microstructure(live_ltp, vol_so_far, uq, float_map.get(sym, 0))
+            uc_score = compute_uc_conviction_score(vol_ratio, clv_now, ret_5d_pct, dist_52w_high_pct, micro)
 
             passed_step1 = (avg20d_cr <= MAX_AVG_TURNOVER_20D_CR) and (open_gap_pct <= MAX_OPEN_GAP_PCT)
 
@@ -820,6 +1007,18 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
                 "high_925": round(high_so_far, 2),
                 "vol10m_ratio": vol_ratio,
                 "avg20d_cr": avg20d_cr,
+                "atp": micro["atp"],
+                "ltp_vs_atp_pct": micro["ltp_vs_atp_pct"],
+                "total_buy_qty": micro["total_buy_qty"],
+                "total_sell_qty": micro["total_sell_qty"],
+                "bid_ask_ratio": micro["bid_ask_ratio"],
+                "uc_limit": micro["uc_limit"],
+                "room_to_uc_pct": micro["room_to_uc_pct"],
+                "float_shares": micro["float_shares"],
+                "float_traded_pct": micro["float_traded_pct"],
+                "ret_5d_pct": ret_5d_pct,
+                "dist_52w_high_pct": dist_52w_high_pct,
+                "uc_score": uc_score,
                 "passed_step1": passed_step1,
             })
 
@@ -838,6 +1037,19 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
                 "avg_vol_20d": int(avg_vol_20d),
                 "avg20d_cr": avg20d_cr,
                 "vol10m_ratio": vol_ratio,
+                "float_shares": micro["float_shares"],
+                "float_traded_pct": micro["float_traded_pct"],
+                "ret_5d_pct": ret_5d_pct,
+                "dist_52w_high_pct": dist_52w_high_pct,
+                "atp": micro["atp"],
+                "ltp_vs_atp_pct": micro["ltp_vs_atp_pct"],
+                "total_buy_qty": micro["total_buy_qty"],
+                "total_sell_qty": micro["total_sell_qty"],
+                "prev_sell_qty": micro["total_sell_qty"],
+                "bid_ask_ratio": micro["bid_ask_ratio"],
+                "uc_limit": micro["uc_limit"],
+                "room_to_uc_pct": micro["room_to_uc_pct"],
+                "uc_score": uc_score,
                 "alerted_today": False,
                 "alerted_stage": "",
                 "alert_price": 0.0,
@@ -848,8 +1060,24 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
                 "stop_notified": False,
             }
 
+            is_gap_exhausted = (
+                open_gap_pct >= GAP_EXHAUSTION_MIN_GAP
+                and (gain_now > GAP_EXHAUSTION_MAX_GAIN or vol_ratio > GAP_EXHAUSTION_MAX_VOL)
+            )
+            # Live Upstox microstructure guardrails (enforced when live order-book is available)
+            micro_ok = True
+            if micro["has_upstox"]:
+                if micro["atp"] > 0 and micro["ltp_vs_atp_pct"] < MIN_LTP_VS_ATP_PCT:
+                    micro_ok = False
+                if micro["bid_ask_ratio"] < MIN_BID_ASK_RATIO:
+                    micro_ok = False
+                if micro["uc_limit"] > 0 and micro["room_to_uc_pct"] < MIN_ROOM_TO_UC_PCT:
+                    micro_ok = False
+
             if (
-                vol_ratio >= MIN_VOL_OPEN_RATIO
+                not is_gap_exhausted
+                and micro_ok
+                and vol_ratio >= MIN_VOL_OPEN_RATIO
                 and MIN_GAIN_AT_925_PCT <= gain_now <= MAX_GAIN_AT_925_PCT
                 and clv_now >= 0.70
             ):
@@ -868,8 +1096,10 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
 
     append_csv_rows(UNIVERSE_LOG_CSV, UNIVERSE_HEADERS, universe_rows)
 
-    step2a_hits.sort(key=lambda x: x["vol10m_ratio"], reverse=True)
-    selected_2a = step2a_hits[:MAX_ALERTS_PER_DAY]
+    # Rank strictly by multi-angle UC Conviction Score (tie-breaker: opening volume velocity)
+    step2a_hits.sort(key=lambda x: (x["uc_score"], x["vol10m_ratio"]), reverse=True)
+    max_picks = 1 if STRICT_TOP_1_ONLY else MAX_ALERTS_PER_DAY
+    selected_2a = step2a_hits[:max_picks]
 
     alerted_map = {s["symbol"]: s["alert_price"] for s in selected_2a}
     alert_ts = now.strftime("%Y-%m-%d %H:%M:%S")
@@ -893,20 +1123,29 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
 
     if selected_2a:
         alert_rows = []
-        lines = [f"⚡ *CHARTINK 925 BLASTER — 9:25 AM IGNITION ({now.strftime('%I:%M %p IST')})*"]
-        lines.append(f"_Recorded {len(frozen_stocks)} small/mid-caps | Live Entry Alerts:_\n")
+        lines = [f"⚡ *CHARTINK 925 BLASTER — 9:25 AM UC IGNITION ({now.strftime('%I:%M %p IST')})*"]
+        lines.append(f"_Recorded {len(frozen_stocks)} small/mid-caps | Ranked by UC Conviction Score:_\n")
         for idx, s in enumerate(selected_2a, 1):
             t5 = round(s["alert_price"] * (1 + TARGET_MILESTONE_PCT / 100.0), 2)
             sl = round(s["alert_price"] * (1 + STOP_INVALIDATION_PCT / 100.0), 2)
+            rank_tag = "TOP_1_UC_PICK" if idx == 1 else f"RUNNER_UP_{idx}"
+            badge = "🏆 *#1 TOP UC PICK*" if idx == 1 else f"#{idx} _(Comparison)_"
+            micro_str = (
+                f"   • ATP: ₹{s['atp']} ({s['ltp_vs_atp_pct']:+.2f}%) | Bid/Ask: *{s['bid_ask_ratio']}x* | Room to UC: {s['room_to_uc_pct']}%\n"
+                if s["atp"] > 0
+                else ""
+            )
             lines.append(
-                f"{idx}. *{s['symbol']}* — Live ₹{s['alert_price']} (*+{s['gain_pct']}%*)\n"
-                f"   • Open Vol: *{s['vol10m_ratio']}x* avg | Turnover: ₹{s['avg20d_cr']} Cr\n"
+                f"{badge} — *{s['symbol']}* @ ₹{s['alert_price']} (*+{s['gain_pct']}%*) | Score: *{s['uc_score']}*\n"
+                f"   • Open Vol: *{s['vol10m_ratio']}x* | Float Traded: {s['float_traded_pct']}% | 5D Base: {s['ret_5d_pct']:+.1f}%\n"
+                f"{micro_str}"
                 f"   • +5% Target: ₹{t5} | -2.5% Stop: ₹{sl}"
             )
             alert_rows.append({
                 "date": today_str,
                 "time_ist": time_str,
                 "stage": "STEP2A_925AM",
+                "rank_tag": rank_tag,
                 "symbol": s["symbol"],
                 "prev_close": s["prev_close"],
                 "day_open": s["day_open"],
@@ -919,6 +1158,19 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
                 "day_vol_mult": s["day_vol_mult"],
                 "intraday_clv": s["intraday_clv"],
                 "avg20d_cr": s["avg20d_cr"],
+                "atp": s["atp"],
+                "ltp_vs_atp_pct": s["ltp_vs_atp_pct"],
+                "total_buy_qty": s["total_buy_qty"],
+                "total_sell_qty": s["total_sell_qty"],
+                "bid_ask_ratio": s["bid_ask_ratio"],
+                "ask_delta_pct": 0.0,
+                "uc_limit": s["uc_limit"],
+                "room_to_uc_pct": s["room_to_uc_pct"],
+                "float_shares": s["float_shares"],
+                "float_traded_pct": s["float_traded_pct"],
+                "ret_5d_pct": s["ret_5d_pct"],
+                "dist_52w_high_pct": s["dist_52w_high_pct"],
+                "uc_score": s["uc_score"],
                 "eod_high": "",
                 "eod_close": "",
                 "max_gain_from_alert_pct": "",
@@ -963,7 +1215,7 @@ def merge_late_chartink_symbols() -> dict | None:
     yf_syms = [f"{s}.NS" for s in new_symbols]
 
     d1 = yf.download(
-        yf_syms, period="2mo", interval="1d", group_by="ticker",
+        yf_syms, period="1y", interval="1d", group_by="ticker",
         auto_adjust=True, threads=True, progress=False
     )
     d1m = yf.download(
@@ -1058,8 +1310,13 @@ def merge_late_chartink_symbols() -> dict | None:
                 "stop_notified": False,
             }
 
+            is_gap_exhausted = (
+                open_gap_pct >= GAP_EXHAUSTION_MIN_GAP
+                and (gain_now > GAP_EXHAUSTION_MAX_GAIN or vol_ratio > GAP_EXHAUSTION_MAX_VOL)
+            )
             if (
-                vol_ratio >= MIN_VOL_OPEN_RATIO
+                not is_gap_exhausted
+                and vol_ratio >= MIN_VOL_OPEN_RATIO
                 and MIN_GAIN_AT_925_PCT <= gain_now <= MAX_GAIN_AT_925_PCT
                 and clv_now >= 0.70
             ):
@@ -1198,14 +1455,22 @@ def run_step2b_single_poll():
             yf_day_vol = int(df["Volume"].sum())
 
             sym = meta["symbol"]
-            if sym in upstox_quotes and upstox_quotes[sym]["price"] > 0:
-                live_price = upstox_quotes[sym]["price"]
-                day_vol = max(upstox_quotes[sym]["volume"], yf_day_vol)
+            uq = upstox_quotes.get(sym)
+            if uq and uq["price"] > 0:
+                live_price = uq["price"]
+                day_vol = max(uq["volume"], yf_day_vol)
                 day_high = max(day_high, live_price)
                 day_low = min(day_low, live_price)
             else:
                 live_price = yf_price
                 day_vol = yf_day_vol
+
+            micro_now = compute_microstructure(live_price, float(day_vol), uq, int(meta.get("float_shares") or 0))
+            prev_sell = int(meta.get("prev_sell_qty") or 0)
+            curr_sell = micro_now["total_sell_qty"]
+            ask_delta_pct = round(((curr_sell - prev_sell) / prev_sell) * 100.0, 2) if (micro_now["has_upstox"] and prev_sell > 0) else 0.0
+            if micro_now["has_upstox"]:
+                meta["prev_sell_qty"] = curr_sell
 
             if live_price <= 0 or meta["avg_vol_20d"] <= 0:
                 continue
@@ -1253,12 +1518,30 @@ def run_step2b_single_poll():
                 candle_15m_vel = round(candle_15m_vol / meta["avg_vol_20d"], 2)
                 day_vol_mult = round(day_vol / meta["avg_vol_20d"], 2)
 
+                micro_ok_2b = True
+                if micro_now["has_upstox"]:
+                    if micro_now["atp"] > 0 and micro_now["ltp_vs_atp_pct"] < MIN_LTP_VS_ATP_PCT:
+                        micro_ok_2b = False
+                    if micro_now["bid_ask_ratio"] < MIN_BID_ASK_RATIO:
+                        micro_ok_2b = False
+                    if micro_now["uc_limit"] > 0 and micro_now["room_to_uc_pct"] < MIN_ROOM_TO_UC_PCT:
+                        micro_ok_2b = False
+
                 if (
-                    live_price > meta["high_925"]
+                    micro_ok_2b
+                    and live_price > meta["high_925"]
                     and SUDDEN_BLAST_MIN_GAIN <= gain_pct <= SUDDEN_BLAST_MAX_GAIN
                     and intraday_clv >= MIN_INTRADAY_CLV
                     and candle_15m_vel >= SUDDEN_BLAST_15M_VEL
                 ):
+                    uc_score_2b = compute_uc_conviction_score(
+                        candle_15m_vel,
+                        intraday_clv,
+                        float(meta.get("ret_5d_pct") or 0.0),
+                        float(meta.get("dist_52w_high_pct") or 0.0),
+                        micro_now,
+                        ask_delta_pct=ask_delta_pct,
+                    )
                     sudden_blasts.append({
                         **meta,
                         "alert_price": round(live_price, 2),
@@ -1268,6 +1551,16 @@ def run_step2b_single_poll():
                         "candle_15m_vel": candle_15m_vel,
                         "day_vol": day_vol,
                         "day_vol_mult": day_vol_mult,
+                        "atp": micro_now["atp"],
+                        "ltp_vs_atp_pct": micro_now["ltp_vs_atp_pct"],
+                        "total_buy_qty": micro_now["total_buy_qty"],
+                        "total_sell_qty": micro_now["total_sell_qty"],
+                        "bid_ask_ratio": micro_now["bid_ask_ratio"],
+                        "ask_delta_pct": ask_delta_pct,
+                        "uc_limit": micro_now["uc_limit"],
+                        "room_to_uc_pct": micro_now["room_to_uc_pct"],
+                        "float_traded_pct": micro_now["float_traded_pct"],
+                        "uc_score": uc_score_2b,
                     })
         except Exception:
             continue
@@ -1294,9 +1587,12 @@ def run_step2b_single_poll():
             )
         send_telegram("\n".join(lines))
 
+    max_cap = 1 if STRICT_TOP_1_ONLY else MAX_ALERTS_PER_DAY
+    remaining_blast_slots = max(0, max_cap - alerts_sent_today)
+
     if sudden_blasts and remaining_blast_slots > 0:
         state_changed = True
-        sudden_blasts.sort(key=lambda x: (x["candle_15m_vel"], x["gain_pct"]), reverse=True)
+        sudden_blasts.sort(key=lambda x: (x.get("uc_score", 0.0), x["candle_15m_vel"]), reverse=True)
         selected_blasts = sudden_blasts[:remaining_blast_slots]
 
         alerted_map = {s["symbol"]: s["alert_price"] for s in selected_blasts}
@@ -1320,15 +1616,22 @@ def run_step2b_single_poll():
         for idx, s in enumerate(selected_blasts, 1):
             t5 = round(s["alert_price"] * (1 + TARGET_MILESTONE_PCT / 100.0), 2)
             sl = round(s["alert_price"] * (1 + STOP_INVALIDATION_PCT / 100.0), 2)
+            micro_2b_str = (
+                f"   • ATP: ₹{s.get('atp', 0)} ({s.get('ltp_vs_atp_pct', 0):+.2f}%) | Bid/Ask: *{s.get('bid_ask_ratio', 0)}x* | Ask Δ: {s.get('ask_delta_pct', 0):+.1f}%\n"
+                if s.get("atp", 0) > 0
+                else ""
+            )
             lines.append(
-                f"{idx}. *{s['symbol']}* — Live ₹{s['alert_price']} (*+{s['gain_pct']}%*) | CLV: {s['intraday_clv']}\n"
-                f"   • 15m Blast Vol: *{s['candle_15m_vel']}x* avg | Broke > ₹{s['high_925']}\n"
+                f"{idx}. *{s['symbol']}* — Live ₹{s['alert_price']} (*+{s['gain_pct']}%*) | Score: *{s.get('uc_score', 0)}*\n"
+                f"   • 15m Blast Vol: *{s['candle_15m_vel']}x* avg | Broke > ₹{s['high_925']} | CLV: {s['intraday_clv']}\n"
+                f"{micro_2b_str}"
                 f"   • +5% Target: ₹{t5} | -2.5% Stop: ₹{sl}"
             )
             alert_rows.append({
                 "date": today_str,
                 "time_ist": time_str,
                 "stage": "STEP2B_BLAST",
+                "rank_tag": "BREAKOUT_BLAST",
                 "symbol": s["symbol"],
                 "prev_close": s["prev_close"],
                 "day_open": s["day_open"],
@@ -1341,6 +1644,19 @@ def run_step2b_single_poll():
                 "day_vol_mult": s["day_vol_mult"],
                 "intraday_clv": s["intraday_clv"],
                 "avg20d_cr": s["avg20d_cr"],
+                "atp": s.get("atp", 0.0),
+                "ltp_vs_atp_pct": s.get("ltp_vs_atp_pct", 0.0),
+                "total_buy_qty": s.get("total_buy_qty", 0),
+                "total_sell_qty": s.get("total_sell_qty", 0),
+                "bid_ask_ratio": s.get("bid_ask_ratio", 0.0),
+                "ask_delta_pct": s.get("ask_delta_pct", 0.0),
+                "uc_limit": s.get("uc_limit", 0.0),
+                "room_to_uc_pct": s.get("room_to_uc_pct", 0.0),
+                "float_shares": s.get("float_shares", 0),
+                "float_traded_pct": s.get("float_traded_pct", 0.0),
+                "ret_5d_pct": s.get("ret_5d_pct", 0.0),
+                "dist_52w_high_pct": s.get("dist_52w_high_pct", 0.0),
+                "uc_score": s.get("uc_score", 0.0),
                 "eod_high": "",
                 "eod_close": "",
                 "max_gain_from_alert_pct": "",
@@ -1451,6 +1767,14 @@ def run_step3_audit():
                 "high_925": meta["high_925"],
                 "vol10m_ratio": meta["vol10m_ratio"],
                 "avg20d_cr": meta["avg20d_cr"],
+                "atp": meta.get("atp", 0.0),
+                "ltp_vs_atp_pct": meta.get("ltp_vs_atp_pct", 0.0),
+                "bid_ask_ratio": meta.get("bid_ask_ratio", 0.0),
+                "float_traded_pct": meta.get("float_traded_pct", 0.0),
+                "ret_5d_pct": meta.get("ret_5d_pct", 0.0),
+                "dist_52w_high_pct": meta.get("dist_52w_high_pct", 0.0),
+                "room_to_uc_pct": meta.get("room_to_uc_pct", 0.0),
+                "uc_score": meta.get("uc_score", 0.0),
                 "day_high": day_high,
                 "day_close": day_close,
                 "gain_from_925_to_high_pct": gain_high_925,
@@ -1517,9 +1841,11 @@ def run_health_check():
     now = now_ist()
     scan_url = os.getenv("CHARTINK_URL", "").strip()
     has_tg = bool(os.getenv("TELEGRAM_BOT_TOKEN", "").strip() and os.getenv("TELEGRAM_CHAT_ID", "").strip())
-    print(f"[{now.isoformat()}] CHARTINK 925 BLASTER (v7.3) — Health Check:", flush=True)
+    has_upstox = bool(os.getenv("UPSTOX_ACCESS_TOKEN", "").strip())
+    print(f"[{now.isoformat()}] CHARTINK 925 BLASTER (v7.5 — UC Microstructure) — Health Check:", flush=True)
     print(f"  - CHARTINK_URL Secret Present: {bool(scan_url)}", flush=True)
     print(f"  - Telegram Secrets Present   : {has_tg}", flush=True)
+    print(f"  - Upstox Token Present       : {has_upstox}", flush=True)
     if scan_url:
         try:
             bt_label, bt_syms = fetch_chartink_backtest_925(allow_latest_925=True)
