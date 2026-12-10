@@ -19,7 +19,7 @@
       "alerted_stage": "STEP2A_925AM",
       "alert_price": 460.35,
       "alert_time": "2026-12-10 09:31:48",
-      "post_high": 460.35,
+      "post_high": 462.8,
       "post_low": 460.35,
       "hit_5pct_notified": false,
       "stop_notified": false
@@ -82,8 +82,8 @@
       "alerted_stage": "STEP2A_925AM",
       "alert_price": 518.45,
       "alert_time": "2026-12-10 09:31:48",
-      "post_high": 518.45,
-      "post_low": 518.45,
+      "post_high": 519.45,
+      "post_low": 515.3,
       "hit_5pct_notified": false,
       "stop_notified": false
     },
@@ -124,9 +124,9 @@
       "alerted_stage": "STEP2A_925AM",
       "alert_price": 259.21,
       "alert_time": "2026-12-10 09:31:48",
-      "post_high": 259.21,
+      "post_high": 273.81,
       "post_low": 259.21,
-      "hit_5pct_notified": false,
+      "hit_5pct_notified": true,
       "stop_notified": false
     },
     {
