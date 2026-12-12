@@ -9,7 +9,7 @@ on:
   schedule:
     # Warm-starts runner at 9:12 AM IST (03:42 UTC, Mon-Fri) — ready before 9:20 AM.
     # Waits until 9:27:00 AM IST, polls Chartink Backtest every 1 minute for exact "DD-MM-YYYY 9:25 am" stocks,
-    # records 100% of them, and tracks live breakouts + targets/SLs until 3:05 PM IST.
+    # records 100% of them, and tracks live breakouts + targets/SLs until 3:00 PM IST.
     - cron: '42 3 * * 1-5'
     # EOD Backend P&L Audit at 3:47 PM IST (10:17 UTC, Mon-Fri)
     - cron: '17 10 * * 1-5'
