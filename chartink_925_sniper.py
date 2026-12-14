@@ -1,5 +1,6 @@
 import argparse
 import csv
+import gzip
 import io
 import json
 import os
@@ -18,6 +19,7 @@ from playwright.sync_api import sync_playwright
 # ==============================================================================
 IST = timezone(timedelta(hours=5, minutes=30))
 UPSTOX_QUOTE_URL = "https://api.upstox.com/v2/market-quote/quotes"
+UPSTOX_NSE_INSTRUMENTS_URL = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
 NSE_EQUITY_URLS = [
     "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv",
     "https://archives.nseindia.com/content/equities/EQUITY_L.csv",
@@ -397,6 +399,12 @@ CHARTINK_META_WORDS = {
     "TELECOM", "IT", "UTILITIES", "MATERIALS", "INFRASTRUCTURE",
     "PHARMA", "CEMENT", "POWER", "DEFENCE", "CO-WORKING", "RETAIL",
     "CONSUMER", "CAPITAL", "COMMODITIES", "DIVERSIFIED", "NA", "N/A",
+    "TRANSPORTATION", "LOGISTICS", "TRADING", "PAPER", "MINING",
+    "PACKAGING", "PLASTICS", "JEWELLERY", "SHIPPING", "ENGINEERING",
+    "HOSPITALITY", "EDUCATION", "AVIATION", "AGRO", "FERTILIZERS",
+    "SUGAR", "TYRES", "FOOTWEAR", "CABLES", "ELECTRONICS", "SOFTWARE",
+    "HARDWARE", "CONGLOMERATE", "CONSTRUCTION", "INSURANCE", "FINANCE",
+    "TECHNOLOGY", "AGRICULTURE", "HOTELS", "TOURISM", "PAINTS",
 }
 
 
@@ -686,9 +694,50 @@ def poll_backtest_until_925_appears() -> list[str]:
 
 
 def fetch_isin_map() -> dict[str, str]:
+    """
+    Loads NSE equity symbol -> ISIN (or instrument_key suffix) mapping.
+    Primary: Upstox's official CloudFront NSE.json.gz master (cloud-friendly, never WAF-blocked).
+    Backup : NSE EQUITY_L.csv archive with browser headers.
+    """
     if not os.getenv("UPSTOX_ACCESS_TOKEN", "").strip():
         return {}
-    headers = {"User-Agent": "Mozilla/5.0"}
+
+    # Source 1: Official Upstox NSE Instrument Master (CloudFront CDN)
+    try:
+        r = requests.get(
+            UPSTOX_NSE_INSTRUMENTS_URL,
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=25,
+        )
+        r.raise_for_status()
+        raw_bytes = gzip.decompress(r.content) if r.content[:2] == b"\x1f\x8b" else r.content
+        items = json.loads(raw_bytes.decode("utf-8"))
+        mapping: dict[str, str] = {}
+        for item in items:
+            if item.get("segment") != "NSE_EQ":
+                continue
+            itype = str(item.get("instrument_type", "")).upper()
+            if itype not in ("EQ", "BE", "BZ", "SM", "ST", ""):
+                continue
+            sym = str(item.get("trading_symbol", "")).strip().upper()
+            ikey = str(item.get("instrument_key", "")).strip()
+            if sym and ikey.startswith("NSE_EQ|"):
+                isin = ikey.split("|", 1)[1].strip()
+                # Prefer EQ series if duplicate symbol exists
+                if sym not in mapping or itype == "EQ":
+                    mapping[sym] = isin
+        if mapping:
+            print(f"Instrument map loaded from Upstox NSE.json.gz: {len(mapping)} NSE_EQ symbols.", flush=True)
+            return mapping
+    except Exception as e:
+        print(f"Upstox NSE.json.gz fetch warning (trying NSE CSV backup): {e}", flush=True)
+
+    # Source 2: NSE EQUITY_L.csv fallback
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept": "text/csv,text/plain,*/*",
+        "Referer": "https://www.nseindia.com/",
+    }
     for url in NSE_EQUITY_URLS:
         try:
             r = requests.get(url, headers=headers, timeout=20)
@@ -696,17 +745,23 @@ def fetch_isin_map() -> dict[str, str]:
             df = pd.read_csv(io.StringIO(r.text))
             df.columns = [c.strip().upper() for c in df.columns]
             if "SERIES" in df.columns:
-                df = df[df["SERIES"].str.strip() == "EQ"]
+                df = df[df["SERIES"].str.strip().isin(["EQ", "BE"])]
             isin_col = "ISIN NUMBER" if "ISIN NUMBER" in df.columns else None
             if not isin_col:
-                return {}
-            return {
+                continue
+            mapping = {
                 str(row["SYMBOL"]).strip().upper(): str(row[isin_col]).strip()
                 for _, row in df.iterrows()
                 if str(row["SYMBOL"]).strip()
             }
-        except Exception:
+            if mapping:
+                print(f"Instrument map loaded from NSE CSV: {len(mapping)} symbols.", flush=True)
+                return mapping
+        except Exception as e:
+            print(f"NSE CSV fetch warning ({url}): {e}", flush=True)
             continue
+
+    print("WARNING: Failed to load ISIN map from both Upstox NSE.json.gz and NSE CSV!", flush=True)
     return {}
 
 
@@ -724,6 +779,7 @@ def fetch_upstox_live(stocks: list[dict]) -> dict[str, dict]:
 
     keys = list(dict.fromkeys(f"NSE_EQ|{s['isin']}" for s in stocks if s.get("isin")))
     if not keys:
+        print(f"Upstox quote skipped: 0 valid ISIN keys matched out of {len(stocks)} symbols.", flush=True)
         return {}
 
     headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
@@ -778,6 +834,7 @@ def fetch_upstox_live(stocks: list[dict]) -> dict[str, dict]:
             print(f"Upstox batch warning: {e}", flush=True)
             continue
 
+    print(f"Upstox live quotes fetched: {len(result)}/{len(keys)} symbols.", flush=True)
     return result
 
 
@@ -973,7 +1030,7 @@ def load_today_state() -> dict | None:
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
             state = json.load(f)
-        if state.get("date") == now_ist().strftime("%Y-%m-%d"):
+        if state.get("date") == now_ist().strftime("%Y-%m-%d") and state.get("stocks"):
             return state
     except Exception:
         pass
@@ -1006,9 +1063,26 @@ def _evaluate_symbols_upstox_first(
     isin_map = fetch_isin_map()
     has_upstox_token = bool(os.getenv("UPSTOX_ACCESS_TOKEN", "").strip())
 
+    # If official NSE instrument map loaded, drop any leaked Chartink metadata words (e.g., TRANSPORTATION)
+    if isin_map:
+        clean_syms = [s for s in symbols_to_eval if s in isin_map]
+        dropped = [s for s in symbols_to_eval if s not in isin_map]
+        if dropped:
+            print(f"Filtered out non-NSE/unmapped labels ({len(dropped)}): {dropped[:10]}", flush=True)
+        if clean_syms:
+            symbols_to_eval = clean_syms
+
     # 1) Primary Live Quotes & Official NSE prev_close from Upstox
     dummy_stocks = [{"symbol": s, "isin": isin_map.get(s, "")} for s in symbols_to_eval]
     upstox_live = fetch_upstox_live(dummy_stocks)
+    upstox_feed_healthy = len(upstox_live) > 0
+
+    if has_upstox_token and not upstox_feed_healthy:
+        print(
+            "WARNING: Upstox returned 0 live quotes (check if UPSTOX_ACCESS_TOKEN expired!). "
+            "Activating automatic yfinance 1m fallback so watchlist is not empty.",
+            flush=True,
+        )
 
     # 2) Historical 1Y daily bars (threads=False avoids yfinance SQLite 'database is locked')
     yf_syms = [f"{s}.NS" for s in symbols_to_eval]
@@ -1017,9 +1091,9 @@ def _evaluate_symbols_upstox_first(
         auto_adjust=True, threads=False, progress=False
     )
 
-    # Only download yfinance 1m bars if Upstox token is not configured
+    # Download yfinance 1m bars whenever Upstox token is missing OR Upstox feed failed/returned partial coverage
     d1m = pd.DataFrame()
-    if not has_upstox_token:
+    if not upstox_feed_healthy or len(upstox_live) < len(symbols_to_eval):
         d1m = yf.download(
             yf_syms, period="1d", interval="1m", group_by="ticker",
             auto_adjust=True, threads=False, progress=False
@@ -1060,7 +1134,7 @@ def _evaluate_symbols_upstox_first(
                 high_so_far = max(uq["high"], live_ltp) if uq["high"] > 0 else live_ltp
                 low_so_far = min(uq["low"], live_ltp) if uq["low"] > 0 else live_ltp
                 vol_so_far = float(uq["volume"])
-            elif not has_upstox_token and not d1m.empty:
+            elif not d1m.empty:
                 df1m = extract_ticker_df(d1m, yf_sym, len(yf_syms)).dropna(subset=["Open", "High", "Low", "Close", "Volume"])
                 if df1m.empty:
                     continue
@@ -1071,7 +1145,6 @@ def _evaluate_symbols_upstox_first(
                 low_so_far = float(df1m["Low"].min())
                 vol_so_far = float(df1m["Volume"].sum())
             else:
-                # Upstox token is active, but Upstox returned no active quote (e.g., ASM/suspended scrip)
                 continue
 
             if prev_close < MIN_PRICE or live_ltp <= 0:
@@ -1178,9 +1251,9 @@ def _evaluate_symbols_upstox_first(
                 )
             )
 
-            # Live Upstox microstructure guardrails (enforced strictly when token is active)
+            # Live Upstox microstructure guardrails (enforced strictly whenever Upstox live feed is healthy)
             micro_ok = True
-            if has_upstox_token:
+            if upstox_feed_healthy:
                 if not micro["has_upstox"] or micro["atp"] <= 0:
                     micro_ok = False
                 elif micro["ltp_vs_atp_pct"] < MIN_LTP_VS_ATP_PCT:
@@ -1445,23 +1518,34 @@ def run_step2b_single_poll():
     for yf_sym in yf_syms:
         try:
             meta = meta_map[yf_sym]
-            df = extract_ticker_df(d15, yf_sym, len(yf_syms)).dropna(subset=["Open", "High", "Low", "Close", "Volume"])
-            if df.empty:
-                continue
-
-            day_high = float(df["High"].max())
-            day_low = float(df["Low"].min())
-            candle_15m_vol = int(df["Volume"].iloc[-1])
-            yf_price = float(df["Close"].iloc[-1])
-            yf_day_vol = int(df["Volume"].sum())
-
             sym = meta["symbol"]
             uq = upstox_quotes.get(sym)
+            df = extract_ticker_df(d15, yf_sym, len(yf_syms)).dropna(subset=["Open", "High", "Low", "Close", "Volume"])
+
+            if not df.empty:
+                day_high = float(df["High"].max())
+                day_low = float(df["Low"].min())
+                candle_15m_vol = int(df["Volume"].iloc[-1])
+                yf_price = float(df["Close"].iloc[-1])
+                yf_day_vol = int(df["Volume"].sum())
+            elif uq and uq["price"] > 0:
+                # Upstox-only fallback when Yahoo Finance 15m hits HTTP 429 rate-limit
+                day_high = max(float(uq.get("high") or 0.0), uq["price"])
+                day_low = min(float(uq.get("low") or uq["price"]), uq["price"])
+                candle_15m_vol = 0
+                yf_price = uq["price"]
+                yf_day_vol = int(uq.get("volume") or 0)
+            else:
+                continue
+
             if uq and uq["price"] > 0:
                 live_price = uq["price"]
                 day_vol = max(uq["volume"], yf_day_vol)
-                day_high = max(day_high, live_price)
-                day_low = min(day_low, live_price)
+                day_high = max(day_high, float(uq.get("high") or live_price), live_price)
+                if uq.get("low", 0) > 0:
+                    day_low = min(day_low, float(uq["low"]), live_price)
+                else:
+                    day_low = min(day_low, live_price)
             else:
                 live_price = yf_price
                 day_vol = yf_day_vol
@@ -1866,10 +1950,23 @@ def run_health_check():
     scan_url = os.getenv("CHARTINK_URL", "").strip()
     has_tg = bool(os.getenv("TELEGRAM_BOT_TOKEN", "").strip() and os.getenv("TELEGRAM_CHAT_ID", "").strip())
     has_upstox = bool(os.getenv("UPSTOX_ACCESS_TOKEN", "").strip())
-    print(f"[{now.isoformat()}] CHARTINK 925 BLASTER (v7.6 — Upstox-First UC Engine) — Health Check:", flush=True)
+    print(f"[{now.isoformat()}] CHARTINK 925 BLASTER (v7.7 — Upstox-First + CloudFront Master) — Health Check:", flush=True)
     print(f"  - CHARTINK_URL Secret Present: {bool(scan_url)}", flush=True)
     print(f"  - Telegram Secrets Present   : {has_tg}", flush=True)
     print(f"  - Upstox Token Present       : {has_upstox}", flush=True)
+    if has_upstox:
+        imap = fetch_isin_map()
+        test_sym = "RELIANCE" if "RELIANCE" in imap else (next(iter(imap), "") if imap else "")
+        if test_sym:
+            q_test = fetch_upstox_live([{"symbol": test_sym, "isin": imap[test_sym]}])
+            if test_sym in q_test and q_test[test_sym].get("price", 0) > 0:
+                qt = q_test[test_sym]
+                print(
+                    f"  - Upstox Live Quote Test OK  : {test_sym} LTP=₹{qt['price']} prev_close=₹{qt['prev_close']} ATP=₹{qt['atp']}",
+                    flush=True,
+                )
+            else:
+                print("  - Upstox Live Quote Test FAIL: 0 quotes returned (refresh UPSTOX_ACCESS_TOKEN!)", flush=True)
     if scan_url:
         try:
             bt_label, bt_syms = fetch_chartink_backtest_925(allow_latest_925=True)
