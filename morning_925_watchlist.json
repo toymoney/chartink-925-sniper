@@ -1,7 +1,7 @@
 {
   "date": "2026-12-14",
   "captured_at": "09:58:50",
-  "backtest_merged": false,
+  "backtest_merged": true,
   "alerts_sent": 0,
   "stocks": [
     {
