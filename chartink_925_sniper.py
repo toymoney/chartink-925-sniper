@@ -118,6 +118,9 @@ UNIVERSE_HEADERS = [
 ]
 
 
+_UPSTOX_ALERTED = {"sent": False}
+
+
 def now_ist() -> datetime:
     return datetime.now(IST)
 
@@ -156,7 +159,8 @@ def append_csv_rows(filepath: str, headers: list[str], rows: list[dict]):
 
 
 def git_sync_records(msg: str):
-    """Commits watchlist & CSV records mid-day when running in GitHub Actions."""
+    """Commits watchlist & CSV records mid-day when running in GitHub Actions.
+    Retries with pull --rebase so a push never silently fails on a non-fast-forward."""
     if os.getenv("GITHUB_ACTIONS", "").lower() != "true":
         return
     try:
@@ -164,9 +168,20 @@ def git_sync_records(msg: str):
         subprocess.run(["git", "config", "user.email", "github-actions[bot]@users.noreply.github.com"], check=False)
         subprocess.run(["git", "add", STATE_FILE, RECORDS_DIR], check=False)
         diff = subprocess.run(["git", "diff", "--staged", "--quiet"])
-        if diff.returncode != 0:
-            subprocess.run(["git", "commit", "-m", msg], check=False)
-            subprocess.run(["git", "push"], check=False)
+        if diff.returncode == 0:
+            return
+        subprocess.run(["git", "commit", "-m", msg], check=False)
+        for attempt in range(1, 5):
+            push = subprocess.run(["git", "push"], capture_output=True, text=True)
+            if push.returncode == 0:
+                return
+            print(f"Git push attempt {attempt} failed: {(push.stderr or push.stdout)[:200]}", flush=True)
+            rb = subprocess.run(["git", "pull", "--rebase", "--autostash"], capture_output=True, text=True)
+            if rb.returncode != 0:
+                subprocess.run(["git", "rebase", "--abort"], check=False)
+                print(f"Git rebase failed: {(rb.stderr or rb.stdout)[:200]}", flush=True)
+            time.sleep(3 * attempt)
+        send_telegram("⚠️ CHARTINK 925 BLASTER: could not push records to GitHub after 4 tries (data is still in this run's logs).")
     except Exception as e:
         print(f"Git sync skipped: {e}")
 
@@ -796,6 +811,12 @@ def fetch_upstox_live(stocks: list[dict]) -> dict[str, dict]:
             )
             if resp.status_code != 200:
                 print(f"Upstox API HTTP {resp.status_code}: {resp.text[:160]}", flush=True)
+                if resp.status_code in (401, 403) and not _UPSTOX_ALERTED["sent"]:
+                    _UPSTOX_ALERTED["sent"] = True
+                    send_telegram(
+                        "⚠️ CHARTINK 925 BLASTER: Upstox token rejected (HTTP %d). "
+                        "Update the UPSTOX_ACCESS_TOKEN secret. Running on yfinance fallback meanwhile." % resp.status_code
+                    )
                 continue
             raw = resp.json().get("data", {})
             for _, quote in raw.items():
@@ -1404,6 +1425,7 @@ def run_step1_and_step2a(override_symbols: list[str] | None = None) -> dict:
         "captured_at": time_str,
         "backtest_merged": False,
         "alerts_sent": len(selected_2a),
+        "captured_symbols": sorted(set(raw_symbols)),
         "stocks": frozen_stocks,
     }
     save_state(state)
@@ -1437,7 +1459,7 @@ def merge_late_backtest_925_symbols() -> dict | None:
     today_str = now.strftime("%Y-%m-%d")
     time_str = now.strftime("%H:%M:%S")
 
-    existing_syms = {s["symbol"] for s in state.get("stocks", [])}
+    existing_syms = {s["symbol"] for s in state.get("stocks", [])} | set(state.get("captured_symbols", []))
     _, bt_syms = fetch_chartink_backtest_925(target_date_str=today_str, allow_latest_925=False)
     new_symbols = [s for s in bt_syms if s not in existing_syms]
 
@@ -1460,6 +1482,7 @@ def merge_late_backtest_925_symbols() -> dict | None:
     append_csv_rows(UNIVERSE_LOG_CSV, UNIVERSE_HEADERS, universe_rows)
 
     state["stocks"].extend(added_stocks)
+    state["captured_symbols"] = sorted(set(state.get("captured_symbols", [])) | set(new_symbols))
     state["alerts_sent"] = alerts_sent_today + len(selected_late)
     save_state(state)
 
@@ -1981,12 +2004,47 @@ def run_health_check():
             print(f"  - Live Scrape Warning: {e}", flush=True)
 
 
+def is_market_closed_today() -> bool:
+    """True on weekends and NSE trading holidays. Fails open (False) if the holiday API is unreachable."""
+    now = now_ist()
+    if now.weekday() >= 5:
+        return True
+    try:
+        headers = {"Accept": "application/json"}
+        tok = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+        r = requests.get(
+            f"https://api.upstox.com/v2/market/holidays/{now.strftime('%Y-%m-%d')}",
+            headers=headers, timeout=15,
+        )
+        if r.status_code == 200:
+            for h in r.json().get("data", []) or []:
+                if str(h.get("holiday_type", "")).upper() == "TRADING_HOLIDAY" and "NSE" in (h.get("closed_exchanges") or []):
+                    print(f"NSE trading holiday today: {h.get('description')}", flush=True)
+                    return True
+    except Exception as e:
+        print(f"Holiday check skipped (assuming market open): {e}", flush=True)
+    return False
+
+
 def run_auto_by_ist():
     now = now_ist()
     mins = now.hour * 60 + now.minute
+
+    if is_market_closed_today():
+        print(f"[{now.strftime('%H:%M:%S')}] Market closed today (weekend/NSE holiday). Nothing to do - exiting cleanly.", flush=True)
+        return
+
     if mins >= 15 * 60 + 30:
         run_step3_audit()
+    elif mins >= LIVE_LOOP_END_HOUR * 60 + LIVE_LOOP_END_MINUTE:
+        print(f"[{now.strftime('%H:%M:%S')}] Live window already over (>= 15:00 IST). Exiting cleanly.", flush=True)
     else:
+        # One short Telegram line so a late / duplicate start is visible without opening GitHub
+        delay = mins - (9 * 60 + 27)
+        if delay > 0:
+            send_telegram(f"ℹ️ CHARTINK 925 BLASTER started late at {now.strftime('%H:%M')} IST (GitHub delayed the schedule by ~{delay} min). Catching up via Backtest row.")
         run_live_session()
 
 
