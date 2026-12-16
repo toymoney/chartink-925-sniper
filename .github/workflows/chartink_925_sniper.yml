@@ -7,57 +7,99 @@ on:
       - '.github/workflows/chartink_925_sniper.yml'
 
   schedule:
-    # GitHub cron is best-effort: runs can start 10-60 min late or be dropped under load.
-    # So the morning run is triggered 3 times. The first one that starts does the work,
-    # the others queue behind it (cancel-in-progress is false) and exit instantly at 15:00 IST,
-    # or take over automatically if the first run dies.
-    - cron: '35 3 * * 1-5'   # 09:05 AM IST  (main)
-    - cron: '50 3 * * 1-5'   # 09:20 AM IST  (backup 1)
-    - cron: '3 4 * * 1-5'    # 09:33 AM IST  (backup 2 - still catches the 9:25 Backtest row)
-    # EOD Backend P&L Audit at 3:47 PM IST
-    - cron: '17 10 * * 1-5'
+    # Morning live start at 9:11 AM IST (03:41 UTC, Mon-Fri) — off-peak minute, safely under 360m cap until 3:00 PM IST
+    - cron: '41 3 * * 1-5'
+    # EOD Audit at 3:48 PM IST (10:18 UTC, Mon-Fri) — off-peak minute
+    - cron: '18 10 * * 1-5'
 
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Leave as auto for normal runs, or pick check to test Backtest 9:25 AM scrape anytime'
+        description: 'auto (live before 3:30 PM, audit after), audit (EOD audit now), or check (health test)'
         required: false
         default: 'auto'
         type: choice
         options:
           - auto
+          - audit
           - check
 
 permissions:
   contents: write
-  actions: write   # lets the job restart itself if it dies
-
-# live / audit / check are separate lanes so a code push or the EOD audit can never cancel the live run
-concurrency:
-  group: chartink-925-${{ (github.event_name == 'push' || github.event.inputs.mode == 'check') && 'check' || (github.event.schedule == '17 10 * * 1-5' && 'audit' || 'live') }}
-  cancel-in-progress: false
 
 jobs:
-  blaster:
+  # Job 1: Isolated push health check — NEVER cancels or collides with a live market session
+  healthcheck:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
-    # Starting 09:05 IST and ending 15:00 IST = ~355 min; 6h (360) is GitHub's hard cap
-    timeout-minutes: 358
+    timeout-minutes: 10
+    concurrency:
+      group: chartink-925-healthcheck
+      cancel-in-progress: true
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v5
+        uses: actions/checkout@v4
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           cache: 'pip'
 
-      - name: Install dependencies & Chromium browser
+      - name: Install dependencies & Chromium
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install chromium
+
+      - name: Run Health Check
+        env:
+          CHARTINK_URL: ${{ secrets.CHARTINK_URL }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_MENTION: ${{ secrets.TELEGRAM_MENTION }}
+          UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
+        run: python chartink_925_sniper.py --mode check
+
+  # Job 2: Single-instance live session & EOD audit — STRICTLY ONE RUN AT A TIME (zero duplicate alerts / zero git conflicts)
+  blaster:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    concurrency:
+      group: chartink-925-live-only-one
+      cancel-in-progress: false
+    steps:
+      - name: Skip stale queued morning cron after market close
+        id: guard
+        run: |
+          NOW_IST=$(TZ=Asia/Kolkata date +%H%M)
+          echo "Current IST time: $NOW_IST | Event: ${{ github.event_name }} | Cron: ${{ github.event.schedule }}"
+          if [ "${{ github.event_name }}" == "schedule" ] && [ "${{ github.event.schedule }}" == "41 3 * * 1-5" ] && [ "$NOW_IST" -ge 1455 ]; then
+            echo "Morning cron woke up after 14:55 IST (session already covered). Skipping cleanly."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repo
+        if: steps.guard.outputs.skip != 'true'
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        if: steps.guard.outputs.skip != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies & Chromium
+        if: steps.guard.outputs.skip != 'true'
         run: |
           pip install -r requirements.txt
           python -m playwright install chromium
 
       - name: Run CHARTINK 925 BLASTER
+        if: steps.guard.outputs.skip != 'true'
         env:
           CHARTINK_URL: ${{ secrets.CHARTINK_URL }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -65,33 +107,12 @@ jobs:
           TELEGRAM_MENTION: ${{ secrets.TELEGRAM_MENTION }}
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
         run: |
-          if [ "${{ github.event_name }}" == "push" ] || [ "${{ github.event.inputs.mode }}" == "check" ]; then
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ] && [ "${{ github.event.inputs.mode }}" == "check" ]; then
             python chartink_925_sniper.py --mode check
-            exit 0
-          fi
-          # Auto-retry if the script crashes (network blip, Chartink hiccup, etc.)
-          ok=0
-          for attempt in 1 2 3 4 5; do
-            if python chartink_925_sniper.py --mode auto; then ok=1; break; fi
-            echo "Attempt $attempt crashed - retrying in 30s"
-            sleep 30
-          done
-          [ "$ok" == "1" ]
-
-      - name: Telegram failure notice + automatic restart
-        if: failure() || cancelled()
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: |
-          NOW_IST=$(TZ=Asia/Kolkata date +%H%M)
-          MSG="CHARTINK 925 BLASTER job stopped at ${NOW_IST} IST (${{ github.event_name }})."
-          if [ "${{ github.event_name }}" != "push" ] && [ "$NOW_IST" -ge 0845 ] && [ "$NOW_IST" -lt 1450 ]; then
-            MSG="$MSG Restarting automatically."
-            gh workflow run chartink_925_sniper.yml --ref main -f mode=auto || true
-          fi
-          if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
-            curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-              -d chat_id="$TELEGRAM_CHAT_ID" --data-urlencode text="$MSG" >/dev/null || true
+          elif [ "${{ github.event_name }}" == "workflow_dispatch" ] && [ "${{ github.event.inputs.mode }}" == "audit" ]; then
+            python chartink_925_sniper.py --mode audit
+          elif [ "${{ github.event_name }}" == "schedule" ] && [ "${{ github.event.schedule }}" == "18 10 * * 1-5" ]; then
+            python chartink_925_sniper.py --mode audit
+          else
+            python chartink_925_sniper.py --mode auto
           fi
