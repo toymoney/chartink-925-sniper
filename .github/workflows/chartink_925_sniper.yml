@@ -5,17 +5,18 @@ on:
     paths:
       - 'chartink_925_sniper.py'
       - '.github/workflows/chartink_925_sniper.yml'
+      - 'requirements.txt'
 
   schedule:
-    # Morning live start at 9:11 AM IST (03:41 UTC, Mon-Fri) — off-peak minute, safely under 360m cap until 3:00 PM IST
-    - cron: '41 3 * * 1-5'
-    # EOD Audit at 3:48 PM IST (10:18 UTC, Mon-Fri) — off-peak minute
+    # Morning start at 8:55 AM IST (03:25 UTC, Mon-Fri) -> gives 20-min buffer for GitHub cron lag so runner is ready BEFORE 9:15 AM IST
+    - cron: '25 3 * * 1-5'
+    # EOD Audit at 3:48 PM IST (10:18 UTC, Mon-Fri)
     - cron: '18 10 * * 1-5'
 
   workflow_dispatch:
     inputs:
       mode:
-        description: 'auto (live before 3:30 PM, audit after), audit (EOD audit now), or check (health test)'
+        description: 'auto (9:15-9:30 live scan before 3:30 PM, audit after), audit, or check'
         required: false
         default: 'auto'
         type: choice
@@ -28,11 +29,11 @@ permissions:
   contents: write
 
 jobs:
-  # Job 1: Isolated push health check — NEVER cancels or collides with a live market session
+  # Job 1: Fast push health-check (~15s total, NO Playwright/Chromium) — never cancels a live run
   healthcheck:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     concurrency:
       group: chartink-925-healthcheck
       cancel-in-progress: true
@@ -46,21 +47,17 @@ jobs:
           python-version: '3.11'
           cache: 'pip'
 
-      - name: Install dependencies & Chromium
-        run: |
-          pip install -r requirements.txt
-          python -m playwright install chromium
+      - name: Install dependencies (requests only)
+        run: pip install -r requirements.txt
 
-      - name: Run Health Check
+      - name: Run Upstox Direct Health Check
         env:
-          CHARTINK_URL: ${{ secrets.CHARTINK_URL }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          TELEGRAM_MENTION: ${{ secrets.TELEGRAM_MENTION }}
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
         run: python chartink_925_sniper.py --mode check
 
-  # Job 2: Single-instance live session & EOD audit — STRICTLY ONE RUN AT A TIME (zero duplicate alerts / zero git conflicts)
+  # Job 2: Strictly single-instance 9:15-9:30 AM Upstox Direct Scanner & EOD Audit
   blaster:
     if: github.event_name != 'push'
     runs-on: ubuntu-latest
@@ -74,8 +71,8 @@ jobs:
         run: |
           NOW_IST=$(TZ=Asia/Kolkata date +%H%M)
           echo "Current IST time: $NOW_IST | Event: ${{ github.event_name }} | Cron: ${{ github.event.schedule }}"
-          if [ "${{ github.event_name }}" == "schedule" ] && [ "${{ github.event.schedule }}" == "41 3 * * 1-5" ] && [ "$NOW_IST" -ge 1455 ]; then
-            echo "Morning cron woke up after 14:55 IST (session already covered). Skipping cleanly."
+          if [ "${{ github.event_name }}" == "schedule" ] && [ "${{ github.event.schedule }}" == "25 3 * * 1-5" ] && [ "$NOW_IST" -ge 1445 ]; then
+            echo "Morning cron arrived after 14:45 IST — skipping cleanly."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
@@ -92,19 +89,15 @@ jobs:
           python-version: '3.11'
           cache: 'pip'
 
-      - name: Install dependencies & Chromium
+      - name: Install dependencies (requests only — ~5s)
         if: steps.guard.outputs.skip != 'true'
-        run: |
-          pip install -r requirements.txt
-          python -m playwright install chromium
+        run: pip install -r requirements.txt
 
-      - name: Run CHARTINK 925 BLASTER
+      - name: Run UPSTOX DIRECT 9:15-9:30 UC SCANNER
         if: steps.guard.outputs.skip != 'true'
         env:
-          CHARTINK_URL: ${{ secrets.CHARTINK_URL }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          TELEGRAM_MENTION: ${{ secrets.TELEGRAM_MENTION }}
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
         run: |
           if [ "${{ github.event_name }}" == "workflow_dispatch" ] && [ "${{ github.event.inputs.mode }}" == "check" ]; then
