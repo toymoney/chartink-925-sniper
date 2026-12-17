@@ -42,9 +42,9 @@
       "alerted_stage": "UPSTOX_915_930",
       "alert_price": 513.8,
       "alert_time": "2026-12-17 09:17:00",
-      "post_high": 513.8,
-      "post_low": 513.8,
-      "hit_5pct_notified": false,
+      "post_high": 540.35,
+      "post_low": 505.45,
+      "hit_5pct_notified": true,
       "hit_uc_notified": false,
       "stop_notified": false
     },
