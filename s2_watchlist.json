@@ -33,11 +33,11 @@
       "alerted_today": true,
       "alert_price": 380.0,
       "alert_time": "2026-12-23 09:33:00",
-      "post_high": 380.0,
-      "post_low": 380.0,
+      "post_high": 380.15,
+      "post_low": 369.8,
       "hit_5pct_notified": false,
       "hit_uc_notified": false,
-      "stop_notified": false
+      "stop_notified": true
     },
     {
       "symbol": "HARSHA",
