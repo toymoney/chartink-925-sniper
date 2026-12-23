@@ -1,0 +1,2 @@
+date,time_ist,strategy,symbol,prev_close,day_open,open_gap_pct,alert_price,day_high_at_alert,gain_pct,vol_surge_x,live_turnover_cr,avg20d_cr,clv,atp,ltp_vs_atp_pct,total_buy_qty,total_sell_qty,bid_ask_ratio,bid_depth_vs_20d,uc_limit,room_to_uc_pct,ret_5d_pct,s2_rank_score,eod_high,eod_close,max_gain_from_alert_pct,close_pnl_from_alert_pct,status
+2026-12-23,09:33:00,S2_INSTITUTIONAL,TVSELECT,344.75,352.0,2.1,380.0,382.65,10.22,5.15,6.23,1.11,0.91,375.59,1.17,124777,61908,2.02,3.88,413.7,8.87,-4.83,10.4,,,,,PENDING_EOD
