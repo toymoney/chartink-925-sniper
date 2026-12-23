@@ -1,0 +1,93 @@
+name: S4 DAILY UC HUNTER
+
+on:
+  push:
+    paths:
+      - 's4_daily_uc_hunter.py'
+      - '.github/workflows/s4_daily_uc_hunter.yml'
+
+  schedule:
+    # Primary morning auto-start at 8:59 AM IST (03:29 UTC, Mon-Fri)
+    - cron: '29 3 * * 1-5'
+    # Backup morning auto-start at 9:09 AM IST (03:39 UTC, Mon-Fri)
+    - cron: '39 3 * * 1-5'
+    # EOD Audit at 3:57 PM IST (10:27 UTC, Mon-Fri)
+    - cron: '27 10 * * 1-5'
+
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'auto (9:18-14:30 live scan before 3:30 PM, audit after), audit, or check'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - audit
+          - check
+
+permissions:
+  contents: write
+
+jobs:
+  s4-healthcheck:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: s4-daily-uc-healthcheck
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      - run: pip install -r requirements.txt
+      - env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
+        run: python s4_daily_uc_hunter.py --mode check
+
+  s4-scanner:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    concurrency:
+      group: s4-daily-uc-live-only-one
+      cancel-in-progress: false
+    steps:
+      - name: Skip stale morning cron after 14:32 IST
+        id: guard
+        run: |
+          NOW_IST=$(TZ=Asia/Kolkata date +%H%M)
+          if [ "${{ github.event_name }}" == "schedule" ] && ( [ "${{ github.event.schedule }}" == "29 3 * * 1-5" ] || [ "${{ github.event.schedule }}" == "39 3 * * 1-5" ] ) && [ "$NOW_IST" -ge 1432 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.guard.outputs.skip != 'true'
+        uses: actions/checkout@v4
+      - if: steps.guard.outputs.skip != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      - if: steps.guard.outputs.skip != 'true'
+        run: pip install -r requirements.txt
+      - if: steps.guard.outputs.skip != 'true'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ] && [ "${{ github.event.inputs.mode }}" == "check" ]; then
+            python s4_daily_uc_hunter.py --mode check
+          elif [ "${{ github.event_name }}" == "workflow_dispatch" ] && [ "${{ github.event.inputs.mode }}" == "audit" ]; then
+            python s4_daily_uc_hunter.py --mode audit
+          elif [ "${{ github.event_name }}" == "schedule" ] && [ "${{ github.event.schedule }}" == "27 10 * * 1-5" ]; then
+            python s4_daily_uc_hunter.py --mode audit
+          else
+            python s4_daily_uc_hunter.py --mode auto
+          fi

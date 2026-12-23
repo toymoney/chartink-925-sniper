@@ -1,22 +1,19 @@
-name: CHARTINK 925 BLASTER
+name: S1 DIRECT UPSTOX 9:17-9:30 SNIPER
 
 on:
   push:
     paths:
       - 'chartink_925_sniper.py'
       - '.github/workflows/chartink_925_sniper.yml'
-      - 'requirements.txt'
 
   schedule:
-    # Morning start at 8:55 AM IST (03:25 UTC, Mon-Fri) -> gives 20-min buffer for GitHub cron lag so runner is ready BEFORE 9:15 AM IST
     - cron: '25 3 * * 1-5'
-    # EOD Audit at 3:48 PM IST (10:18 UTC, Mon-Fri)
     - cron: '18 10 * * 1-5'
 
   workflow_dispatch:
     inputs:
       mode:
-        description: 'auto (9:15-9:30 live scan before 3:30 PM, audit after), audit, or check'
+        description: 'auto (9:17-9:30 live scan before 3:30 PM, audit after), audit, or check'
         required: false
         default: 'auto'
         type: choice
@@ -29,8 +26,7 @@ permissions:
   contents: write
 
 jobs:
-  # Job 1: Fast push health-check (~15s total, NO Playwright/Chromium) — never cancels a live run
-  healthcheck:
+  s1-healthcheck:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -38,27 +34,19 @@ jobs:
       group: chartink-925-healthcheck
       cancel-in-progress: true
     steps:
-      - name: Checkout repo
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           cache: 'pip'
-
-      - name: Install dependencies (requests only)
-        run: pip install -r requirements.txt
-
-      - name: Run Upstox Direct Health Check
-        env:
+      - run: pip install -r requirements.txt
+      - env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
         run: python chartink_925_sniper.py --mode check
 
-  # Job 2: Strictly single-instance 9:15-9:30 AM Upstox Direct Scanner & EOD Audit
-  blaster:
+  s1-scanner:
     if: github.event_name != 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 355
@@ -66,35 +54,25 @@ jobs:
       group: chartink-925-live-only-one
       cancel-in-progress: false
     steps:
-      - name: Skip stale queued morning cron after market close
+      - name: Skip stale morning cron after 09:32 IST
         id: guard
         run: |
           NOW_IST=$(TZ=Asia/Kolkata date +%H%M)
-          echo "Current IST time: $NOW_IST | Event: ${{ github.event_name }} | Cron: ${{ github.event.schedule }}"
-          if [ "${{ github.event_name }}" == "schedule" ] && [ "${{ github.event.schedule }}" == "25 3 * * 1-5" ] && [ "$NOW_IST" -ge 1445 ]; then
-            echo "Morning cron arrived after 14:45 IST — skipping cleanly."
+          if [ "${{ github.event_name }}" == "schedule" ] && [ "${{ github.event.schedule }}" == "25 3 * * 1-5" ] && [ "$NOW_IST" -ge 932 ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
-
-      - name: Checkout repo
-        if: steps.guard.outputs.skip != 'true'
+      - if: steps.guard.outputs.skip != 'true'
         uses: actions/checkout@v4
-
-      - name: Set up Python
-        if: steps.guard.outputs.skip != 'true'
+      - if: steps.guard.outputs.skip != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           cache: 'pip'
-
-      - name: Install dependencies (requests only — ~5s)
-        if: steps.guard.outputs.skip != 'true'
+      - if: steps.guard.outputs.skip != 'true'
         run: pip install -r requirements.txt
-
-      - name: Run UPSTOX DIRECT 9:15-9:30 UC SCANNER
-        if: steps.guard.outputs.skip != 'true'
+      - if: steps.guard.outputs.skip != 'true'
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
