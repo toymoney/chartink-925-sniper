@@ -22,6 +22,8 @@ UPSTOX_NSE_INSTRUMENTS_URL = "https://assets.upstox.com/market-quote/instruments
 UPSTOX_QUOTE_URL = "https://api.upstox.com/v2/market-quote/quotes"
 UPSTOX_HIST_V3_URL = "https://api.upstox.com/v3/historical-candle/{ikey}/days/1/{to_date}/{from_date}"
 UPSTOX_HIST_V2_URL = "https://api.upstox.com/v2/historical-candle/{ikey}/day/{to_date}/{from_date}"
+UPSTOX_INTRADAY_1M_V3 = "https://api.upstox.com/v3/historical-candle/intraday/{ikey}/minutes/1"
+UPSTOX_INTRADAY_1M_V2 = "https://api.upstox.com/v2/historical-candle/intraday/{ikey}/1minute"
 
 NIFTY100_CSV_URLS = [
     "https://www.niftyindices.com/IndexConstituent/ind_nifty100list.csv",
@@ -45,12 +47,12 @@ ETF_SYMBOL_PATTERNS = (
     "BEES", "IETF", "ETF", "GOLD", "SILVER", "LIQUID", "NIFTY", "SENSEX",
     "GILT", "BOND", "SDL", "CPSE", "BHARAT22", "MAFANG", "MON100", "NEXT50",
     "MID150", "SMALL250", "ITBEES", "BANKBEES", "PSUBNK", "PHARMABEES",
-    "MOM100", "LOWVOL", "ALPHA", "NV20", "CONSUMBEES", "INFRABEES", "REIT", "INVIT",
+    "MOM100", "LOWVOL", "ALPHA", "NV20", "CONSUMBEES", "INFRABEES", "REIT", "INVIT", "MONQ50", "MASPTOP50", "Q50", "TOP50", "HNGSNGBEES",
 )
 ETF_NAME_KEYWORDS = (
     "ETF", "EXCHANGE TRADED", "MUTUAL FUND", "INDEX FUND", "LIQUID",
     "SOVEREIGN GOLD", "GOLD FUND", "SILVER FUND", "REIT", "INVIT",
-    "TREASURY", "BHARAT BOND", "NIFTY ", "SENSEX ",
+    "TREASURY", "BHARAT BOND", "NIFTY ", "SENSEX ", "NASDAQ", "S&P 500",
 )
 
 NIFTY_100_FALLBACK = {
@@ -80,8 +82,8 @@ NIFTY_100_FALLBACK = {
 # S2 — 3 UNIVERSAL INSTITUTIONAL RULES (9:16 AM – 1:30 PM IST)
 # ==============================================================================
 SCAN_START_HOUR = 9
-SCAN_START_MINUTE = 16
-SCAN_START_SECOND = 0            # Starts 60s after market open (staggered cleanly vs S1)
+SCAN_START_MINUTE = 17
+SCAN_START_SECOND = 5            # Starts right after 09:16 1-min bar closes (staggered vs S1)
 SCAN_END_HOUR = 13
 SCAN_END_MINUTE = 30
 SCAN_END_SECOND = 0
@@ -91,6 +93,7 @@ SCAN_POLL_INTERVAL_SEC = 60      # Full NSE mid/small-cap scan every 60 seconds
 
 # Rule 1: Abnormal Institutional Volume Surge (no ₹5 Cr daily turnover ceiling!)
 MIN_VOL_SURGE_RATIO = 3.0        # Today's cumulative volume >= 3.0x 20-day full-day avg
+REQUIRE_1M_C2_GT_C1_VOL = True   # NEW v1.1: 1-min Candle 2 Vol (09:16) > Candle 1 Vol (09:15) [any color]
 
 # Rule 2: Real Money + Clean Price Control
 MIN_LIVE_TURNOVER_CR = 5.0       # >= ₹5.0 Cr live traded value (kills ₹60L retail pops)
@@ -120,7 +123,7 @@ S2_ALERTS_HEADERS = [
     "vol_surge_x", "live_turnover_cr", "avg20d_cr", "clv", "atp",
     "ltp_vs_atp_pct", "total_buy_qty", "total_sell_qty", "bid_ask_ratio",
     "bid_depth_vs_20d", "uc_limit", "room_to_uc_pct", "ret_5d_pct",
-    "s2_rank_score", "eod_high", "eod_close", "max_gain_from_alert_pct",
+    "c1_c2_1m", "c2_to_c1_1m_x", "s2_rank_score", "eod_high", "eod_close", "max_gain_from_alert_pct",
     "close_pnl_from_alert_pct", "status",
 ]
 
@@ -137,7 +140,7 @@ S2_UNIVERSE_HEADERS = [
     "open_gap_pct", "ltp", "day_high", "gain_pct", "vol_surge_x",
     "live_turnover_cr", "avg20d_cr", "clv", "atp", "ltp_vs_atp_pct",
     "total_buy_qty", "total_sell_qty", "bid_ask_ratio", "bid_depth_vs_20d",
-    "uc_limit", "room_to_uc_pct", "ret_5d_pct", "s2_rank_score", "block_reason",
+    "uc_limit", "room_to_uc_pct", "ret_5d_pct", "c1_c2_1m", "c2_to_c1_1m_x", "s2_rank_score", "block_reason",
 ]
 
 
@@ -477,15 +480,53 @@ def compute_history_stats(hist_candles: list[list], prev_close: float) -> dict |
     }
 
 
+
+
+def fetch_upstox_intraday_1m(instrument_key: str, today_str: str) -> list[list]:
+    """Fetches today's 1-minute bars via Upstox V3 Intraday Candle API (v2 fallback)."""
+    headers = upstox_headers()
+    ek = url_quote(instrument_key, safe="")
+    for url in [UPSTOX_INTRADAY_1M_V3.format(ikey=ek), UPSTOX_INTRADAY_1M_V2.format(ikey=ek)]:
+        try:
+            r = requests.get(url, headers=headers, timeout=12)
+            if r.status_code == 429:
+                time.sleep(1.5)
+                r = requests.get(url, headers=headers, timeout=12)
+            if r.status_code == 200:
+                candles = (r.json().get("data") or {}).get("candles") or []
+                bars = [c for c in candles if str(c[0])[:10] == today_str]
+                if bars:
+                    bars.sort(key=lambda c: str(c[0]))
+                    return bars
+        except Exception:
+            continue
+    return []
+
+
+def check_1m_c2_gt_c1_vol(bars_1m: list[list]) -> dict:
+    """NEW v1.1 FILTER: 2nd 1-min candle volume (09:16) > 1st 1-min candle volume (09:15), any color."""
+    if len(bars_1m) < 2:
+        return {"ready": False, "passed": False, "c1_c2_1m": "NA", "c2_to_c1_1m_x": 0.0}
+    c1, c2 = bars_1m[0], bars_1m[1]
+    v1, v2 = float(c1[5]), float(c2[5])
+    col1 = "G" if float(c1[4]) >= float(c1[1]) else "R"
+    col2 = "G" if float(c2[4]) >= float(c2[1]) else "R"
+    ratio = round(v2 / v1, 2) if v1 > 0 else 0.0
+    return {"ready": True, "passed": (v1 > 0 and v2 > v1), "c1_c2_1m": f"{col1}->{col2}", "c2_to_c1_1m_x": ratio}
+
+
 # ==============================================================================
-# S2 — 3 UNIVERSAL RULES EVALUATION ENGINE
+# S2 — 3 UNIVERSAL RULES + 1M VOL FILTER EVALUATION ENGINE
 # ==============================================================================
 def evaluate_s2_snapshot(
     universe: dict[str, dict],
     quotes: dict[str, dict],
     now: datetime,
     hist_cache: dict[str, dict | None],
+    vol1m_cache: dict[str, dict] | None = None,
 ) -> tuple[list[dict], list[dict]]:
+    if vol1m_cache is None:
+        vol1m_cache = {}
     """
     S2 3-Rule Institutional Footprint Engine (NO ₹5 Cr turnover cap):
       Stage 1 (In-memory live quote screen across all ~2,100 Mid/Small-Cap stocks):
@@ -601,6 +642,18 @@ def evaluate_s2_snapshot(
         if ret_5d_pct > MAX_5D_RETURN_PCT:
             reasons.append(f"ret5d={ret_5d_pct}%>{MAX_5D_RETURN_PCT}%")
 
+        v1m = vol1m_cache.get(sym)
+        if REQUIRE_1M_C2_GT_C1_VOL and not reasons:
+            if not v1m or not v1m.get("ready"):
+                v1m = check_1m_c2_gt_c1_vol(fetch_upstox_intraday_1m(ikey, today_str))
+                if v1m["ready"]:
+                    vol1m_cache[sym] = v1m
+                time.sleep(0.04)
+            if not v1m.get("passed"):
+                reasons.append(f"1m_c2_vol={v1m.get('c2_to_c1_1m_x', 0)}x<=1.0x")
+        if not v1m:
+            v1m = {"c1_c2_1m": "NA", "c2_to_c1_1m_x": 0.0}
+
         enriched = {
             **cand,
             "avg_vol_20d": int(avg_vol_20d),
@@ -608,6 +661,8 @@ def evaluate_s2_snapshot(
             "vol_surge_x": vol_surge_x,
             "bid_depth_vs_20d": bid_depth_vs_20d,
             "ret_5d_pct": ret_5d_pct,
+            "c1_c2_1m": v1m["c1_c2_1m"],
+            "c2_to_c1_1m_x": v1m["c2_to_c1_1m_x"],
             "s2_rank_score": s2_rank_score,
             "block_reason": "; ".join(reasons),
         }
@@ -650,6 +705,8 @@ def _build_universe_rows(rows: list[dict], now: datetime) -> list[dict]:
             "uc_limit": r["uc_limit"],
             "room_to_uc_pct": r["room_to_uc_pct"],
             "ret_5d_pct": r["ret_5d_pct"],
+            "c1_c2_1m": r.get("c1_c2_1m", "NA"),
+            "c2_to_c1_1m_x": r.get("c2_to_c1_1m_x", 0.0),
             "s2_rank_score": r["s2_rank_score"],
             "block_reason": r.get("block_reason", ""),
         }
@@ -667,7 +724,8 @@ def _fire_s2_alert(pick: dict, now: datetime) -> dict:
     msg = (
         f"🚀 *[S2] INSTITUTIONAL UC PICK ({now.strftime('%I:%M:%S %p IST')})*\n"
         f"*{pick['symbol']}* — Live *₹{apx}* (*+{pick['gain_pct']}%*) | S2 Score: *{pick['s2_rank_score']}*\n"
-        f"• Vol Surge: *{pick['vol_surge_x']}x* 20D avg | Live Money: *₹{pick['live_turnover_cr']} Cr* (Avg ₹{pick['avg20d_cr']} Cr/day)\n"
+        f"• 1m Vol Filter: *{pick.get('c1_c2_1m', 'NA')} ({pick.get('c2_to_c1_1m_x', 0)}x)* | Vol Surge: *{pick['vol_surge_x']}x* 20D avg\n"
+        f"• Live Money: *₹{pick['live_turnover_cr']} Cr* (Avg ₹{pick['avg20d_cr']} Cr/day)\n"
         f"• ATP: ₹{pick['atp']} ({pick['ltp_vs_atp_pct']:+.2f}%) | Bid/Ask: *{pick['bid_ask_ratio']}x* (Depth: {pick['bid_depth_vs_20d']}x 20D)\n"
         f"• UC Limit: ₹{pick['uc_limit']} (Room: *{pick['room_to_uc_pct']}%*) | CLV: {pick['clv']} | 5D Base: {pick['ret_5d_pct']:+.1f}%\n"
         f"• +5% Target: *₹{t5}* | -2.5% Stop: *₹{sl}*"
@@ -698,6 +756,8 @@ def _fire_s2_alert(pick: dict, now: datetime) -> dict:
         "uc_limit": pick["uc_limit"],
         "room_to_uc_pct": pick["room_to_uc_pct"],
         "ret_5d_pct": pick["ret_5d_pct"],
+        "c1_c2_1m": pick.get("c1_c2_1m", "NA"),
+        "c2_to_c1_1m_x": pick.get("c2_to_c1_1m_x", 0.0),
         "s2_rank_score": pick["s2_rank_score"],
         "eod_high": "",
         "eod_close": "",
@@ -784,7 +844,7 @@ def track_s2_alert_loop(state: dict):
 def run_s2_live_session():
     now = now_ist()
     today_str = now.strftime("%Y-%m-%d")
-    print(f"[S2 {now.strftime('%H:%M:%S')}] Starting S2 INSTITUTIONAL UC SCANNER (v1.0)...", flush=True)
+    print(f"[S2 {now.strftime('%H:%M:%S')}] Starting S2 INSTITUTIONAL UC SCANNER (v1.1 + 1m Vol)...", flush=True)
 
     # Resume tracking if today's S2 alert already fired
     existing = load_today_state()
@@ -812,6 +872,7 @@ def run_s2_live_session():
 
     scan_deadline = now_ist().replace(hour=SCAN_END_HOUR, minute=SCAN_END_MINUTE, second=SCAN_END_SECOND, microsecond=0)
     hist_cache: dict[str, dict | None] = {}
+    vol1m_cache: dict[str, dict] = {}
     latest_evaluated: list[dict] = []
     scan_num = 0
 
@@ -822,7 +883,7 @@ def run_s2_live_session():
         scan_num += 1
         t0 = time.time()
         quotes = fetch_upstox_quotes_batch(all_keys)
-        hits, evaluated = evaluate_s2_snapshot(universe, quotes, loop_now, hist_cache)
+        hits, evaluated = evaluate_s2_snapshot(universe, quotes, loop_now, hist_cache, vol1m_cache)
         elapsed = round(time.time() - t0, 1)
 
         if evaluated:
@@ -1012,7 +1073,7 @@ def run_s2_health_check():
     has_tg = bool(os.getenv("TELEGRAM_BOT_TOKEN", "").strip() and os.getenv("TELEGRAM_CHAT_ID", "").strip())
     has_upstox = bool(os.getenv("UPSTOX_ACCESS_TOKEN", "").strip())
 
-    print(f"[{now.isoformat()}] S2 INSTITUTIONAL UC SCANNER (v1.0 — 3 Universal Rules) — Health Check:", flush=True)
+    print(f"[{now.isoformat()}] S2 INSTITUTIONAL UC SCANNER (v1.1 — 3 Universal Rules + 1m C2>C1 Vol) — Health Check:", flush=True)
     print(f"  - Rules                      : Vol >= {MIN_VOL_SURGE_RATIO}x | Money >= ₹{MIN_LIVE_TURNOVER_CR}Cr | B/A >= {MIN_BID_ASK_RATIO}x | Gain {MIN_GAIN_PCT}-{MAX_GAIN_PCT}% | 9:16-1:30 IST", flush=True)
     print(f"  - Isolation from S1          : State={STATE_FILE} | CSVs=records/s2_*.csv (S1 untouched)", flush=True)
     print(f"  - Telegram Secrets Present   : {has_tg}", flush=True)
