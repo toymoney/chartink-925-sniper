@@ -1,0 +1,5 @@
+date,symbol,prev_close,captured_price,gain_at_capture_pct,vol_surge_x,live_turnover_cr,avg20d_cr,bid_ask_ratio,dna_tags,s3_dna_score,day_high,day_close,gain_from_capture_to_high_pct,gain_from_capture_to_close_pct,alerted,exit_stage,exit_pnl_pct
+2026-12-23,TVSSCS,111.53,115.11,3.21,1.17,8.79,7.39,49.77,T1_WAKEUP(2.1x),82.9,115.95,114.67,0.73,-0.38,False,,
+2026-12-23,SHALPAINTS,125.01,131.06,4.84,1.1,206.78,185.12,7.58,T1_WAKEUP(2.7x),75.6,132.48,129.61,1.08,-1.11,False,,
+2026-12-23,GCSL,842.5,882.4,4.74,1.56,50.29,31.43,2.9,T1_WAKEUP(1.6x),47.6,891.5,855.0,1.03,-3.11,False,,
+2026-12-23,ONEPOINT,91.69,95.94,4.64,0.64,24.32,36.64,2.02,T1_WAKEUP(2.5x),36.3,96.36,96.01,0.44,0.07,False,,
