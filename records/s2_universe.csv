@@ -1,3 +1,4 @@
-date,captured_time_ist,symbol,prev_close,day_open,open_gap_pct,ltp,day_high,gain_pct,vol_surge_x,live_turnover_cr,avg20d_cr,clv,atp,ltp_vs_atp_pct,total_buy_qty,total_sell_qty,bid_ask_ratio,bid_depth_vs_20d,uc_limit,room_to_uc_pct,ret_5d_pct,s2_rank_score,block_reason
-2026-12-23,09:33:00,TVSELECT,344.75,352.0,2.1,380.0,382.65,10.22,5.15,6.23,1.11,0.91,375.59,1.17,124777,61908,2.02,3.88,413.7,8.87,-4.83,10.4,
-2026-12-23,09:33:00,HARSHA,491.3,492.55,0.25,518.25,519.3,5.49,3.88,134.82,33.42,0.96,510.61,1.5,494967,207224,2.39,0.73,589.55,13.76,16.52,9.3,ret5d=16.52%>15.0%
+date,captured_time_ist,symbol,prev_close,day_open,open_gap_pct,ltp,day_high,gain_pct,vol_surge_x,live_turnover_cr,avg20d_cr,clv,atp,ltp_vs_atp_pct,total_buy_qty,total_sell_qty,bid_ask_ratio,bid_depth_vs_20d,uc_limit,room_to_uc_pct,ret_5d_pct,c1_c2_1m,c2_to_c1_1m_x,s2_rank_score,block_reason
+2026-12-23,09:33:00,TVSELECT,344.75,352.0,2.1,380.0,382.65,10.22,5.15,6.23,1.11,0.91,375.59,1.17,124777,61908,2.02,3.88,413.7,8.87,-4.83,,,10.4,
+2026-12-23,09:33:00,HARSHA,491.3,492.55,0.25,518.25,519.3,5.49,3.88,134.82,33.42,0.96,510.61,1.5,494967,207224,2.39,0.73,589.55,13.76,16.52,,,9.3,ret5d=16.52%>15.0%
+2026-12-24,13:30:00,PAISALO,70.76,72.5,2.46,75.2,75.25,6.27,1.47,83.11,54.49,0.99,73.51,2.3,4522778,1479235,3.06,0.59,84.91,12.91,-4.24,NA,0.0,4.5,vol=1.47x<3.0x
