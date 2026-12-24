@@ -88,18 +88,18 @@
       "alerted_today": true,
       "alert_price": 337.6,
       "alert_time": "2026-12-24 09:57:00",
-      "post_high": 354.7,
+      "post_high": 356.3,
       "post_low": 337.2,
-      "active_sl_price": 349.42,
+      "active_sl_price": 350.96,
       "sl_stage": "DYNAMIC_TRAIL",
       "be_notified": true,
       "profit_lock_notified": true,
       "trail_notified": true,
       "uc_notified": false,
-      "exited": false,
-      "exit_stage": "OPEN",
-      "exit_price": 0.0,
-      "exit_pnl_pct": 0.0
+      "exited": true,
+      "exit_stage": "PROFIT_TRAIL_EXIT",
+      "exit_price": 350.6,
+      "exit_pnl_pct": 3.85
     }
   ],
   "finalists": [
