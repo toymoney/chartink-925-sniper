@@ -39,7 +39,7 @@
       "post_low": 140.49,
       "hit_5pct_notified": true,
       "hit_uc_notified": false,
-      "stop_notified": false
+      "stop_notified": true
     },
     {
       "symbol": "NRAIL",
