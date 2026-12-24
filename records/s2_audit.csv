@@ -1,3 +1,4 @@
 date,symbol,prev_close,captured_price,gain_at_capture_pct,vol_surge_x,live_turnover_cr,avg20d_cr,bid_ask_ratio,bid_depth_vs_20d,room_to_uc_pct,s2_rank_score,day_high,day_close,gain_from_capture_to_high_pct,gain_from_capture_to_close_pct,alerted
 2026-12-23,TVSELECT,344.75,380.0,10.22,5.15,6.23,1.11,2.02,3.88,8.87,10.4,403.35,383.2,6.14,0.84,True
 2026-12-23,HARSHA,491.3,518.25,5.49,3.88,134.82,33.42,2.39,0.73,13.76,9.3,520.0,501.4,0.34,-3.25,False
+2026-12-24,PAISALO,70.76,75.2,6.27,1.47,83.11,54.49,3.06,0.59,12.91,4.5,76.5,75.64,1.73,0.59,False
