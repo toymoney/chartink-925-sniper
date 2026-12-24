@@ -1,0 +1,3 @@
+date,symbol,uc_band,slot,prev_close,captured_price,gain_at_capture_pct,vol_surge_x,live_turnover_cr,avg20d_cr,bid_ask_ratio,dna_tags,intraday_tags,catalyst,s4_uc_score,day_high,day_close,gain_from_capture_to_high_pct,gain_from_capture_to_close_pct,alerted,exit_stage,exit_pnl_pct
+2026-12-24,NRAIL,20,SLOT-1 MORNING,695.8,787.5,13.18,2.59,5.75,2.03,3.17,BIG_CANDLE_2-15D,CLEAN,NONE,55.6,823.35,728.95,4.55,-7.43,True,BREAKEVEN_EXIT,-0.7
+2026-12-24,KIOCL,20,SLOT-2 MIDDAY/NEWS,301.7,337.6,11.9,44.75,61.18,1.23,2.04,VOL_DRAIN,CLEAN,NONE,84.2,362.0,324.25,7.23,-3.95,True,PROFIT_TRAIL_EXIT,3.85
