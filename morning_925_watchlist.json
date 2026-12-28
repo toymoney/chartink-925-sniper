@@ -1,39 +1,6 @@
 {
   "date": "2026-12-28",
-  "captured_at": "09:30:00",
+  "captured_at": "09:31:20",
   "alerts_sent": 0,
-  "stocks": [
-    {
-      "symbol": "TALBROAUTO",
-      "instrument_key": "NSE_EQ|INE187D01029",
-      "isin": "INE187D01029",
-      "prev_close": 430.2,
-      "day_open": 430.2,
-      "open_gap_pct": 0.0,
-      "ltp": 438.9,
-      "day_high": 439.55,
-      "gain_pct": 2.02,
-      "day_vol": 15343,
-      "live_turnover_cr": 0.66,
-      "clv": 0.95,
-      "atp": 432.36,
-      "ltp_vs_atp_pct": 1.51,
-      "total_buy_qty": 47828,
-      "total_sell_qty": 29611,
-      "bid_ask_ratio": 1.62,
-      "uc_limit": 516.2,
-      "room_to_uc_pct": 17.61,
-      "avg_vol_20d": 889638,
-      "avg20d_cr": 38.27,
-      "vol_ratio": 0.02,
-      "bid_depth_vs_20d": 0.05,
-      "ret_5d_pct": 8.29,
-      "c1_c2_1m": "NA",
-      "c2_to_c1_1m_x": 0.0,
-      "s1_score": 0.0,
-      "block_reason": "avg20d=38.27Cr>5.0Cr; vol=0.02x<1.0x; depth=0.05<0.25",
-      "alerted_today": false,
-      "alert_price": 0.0
-    }
-  ]
+  "stocks": []
 }
