@@ -39,6 +39,10 @@ RECORDS_DIR = "records"
 ALERTS_LOG_CSV = os.path.join(RECORDS_DIR, "chartink_925_alerts_log.csv")
 AUDIT_LOG_CSV = os.path.join(RECORDS_DIR, "chartink_925_audit.csv")
 UNIVERSE_LOG_CSV = os.path.join(RECORDS_DIR, "chartink_925_universe.csv")
+SCANS_LOG_CSV = os.path.join(RECORDS_DIR, "s1_scans.csv")          # every stock that reached S1's checks, every scan
+OUTCOMES_CSV = os.path.join(RECORDS_DIR, "s1_eod_outcomes.csv")    # EOD result of every stock seen in s1_scans
+S1_STRATEGIES = {"S1": "S1_DIRECT_V81", "S1NB": "S1_NO_BIDASK"}     # S1 = with bid/ask >= 1.5, S1NB = same rules without it
+S1_LABEL = {"S1": "S1", "S1NB": "S1 no-BA"}
 
 UPSTOX_BATCH_SIZE = 300
 UPSTOX_BATCH_DELAY_SEC = 0.15
@@ -128,6 +132,19 @@ S1_AUDIT_HEADERS = [
     "gain_from_capture_to_high_pct", "gain_from_capture_to_close_pct", "alerted",
 ]
 
+S1_SCANS_HEADERS = [
+    "date", "scan_time_ist", "scan_num", "symbol", "prev_close", "day_open", "open_gap_pct", "ltp", "day_high",
+    "gain_pct", "day_vol", "vol_ratio", "req_vol_ratio", "live_turnover_cr", "avg20d_cr", "clv", "atp", "ltp_vs_atp_pct",
+    "total_buy_qty", "total_sell_qty", "bid_ask_ratio", "ba_ok", "bid_depth_vs_20d", "uc_limit", "room_to_uc_pct",
+    "ret_5d_pct", "c1_c2_1m", "c2_to_c1_1m_x", "s1_score", "block_reason", "pass_s1", "pass_s1_no_bidask",
+]
+
+S1_OUTCOME_HEADERS = [
+    "date", "symbol", "first_seen_time", "first_seen_price", "first_seen_gain_pct", "times_seen", "ever_pass_s1",
+    "ever_pass_s1_no_bidask", "alerted_by", "last_block_reason", "prev_close", "uc_limit", "day_high", "day_low",
+    "day_close", "hit_uc", "max_gain_from_first_seen_pct", "close_vs_first_seen_pct", "day_high_vs_prev_close_pct",
+]
+
 S1_UNIVERSE_HEADERS = [
     "date", "captured_time_ist", "symbol", "prev_close", "day_open",
     "open_gap_pct", "ltp", "day_high", "gain_pct", "vol_ratio",
@@ -179,7 +196,7 @@ def git_sync_records(msg: str):
     try:
         subprocess.run(["git", "config", "user.name", "github-actions[bot]"], check=False)
         subprocess.run(["git", "config", "user.email", "github-actions[bot]@users.noreply.github.com"], check=False)
-        s1_files = [STATE_FILE, ALERTS_LOG_CSV, AUDIT_LOG_CSV, UNIVERSE_LOG_CSV]
+        s1_files = [STATE_FILE, ALERTS_LOG_CSV, AUDIT_LOG_CSV, UNIVERSE_LOG_CSV, SCANS_LOG_CSV, OUTCOMES_CSV]
         existing_files = [p for p in s1_files if os.path.exists(p)]
         if not existing_files:
             return
@@ -480,8 +497,9 @@ def evaluate_s1_snapshot(
             continue
         if ltp <= op or ltp_vs_atp_pct < 0.0 or clv < MIN_CLV:
             continue
-        if bid_ask_ratio < MIN_BID_ASK_RATIO or room_to_uc_pct < MIN_ROOM_TO_UC_PCT:
+        if room_to_uc_pct < MIN_ROOM_TO_UC_PCT:
             continue
+        ba_ok = bid_ask_ratio >= MIN_BID_ASK_RATIO
 
         stage1.append({
             "symbol": sym,
@@ -503,12 +521,15 @@ def evaluate_s1_snapshot(
             "bid_ask_ratio": bid_ask_ratio,
             "uc_limit": round(uc, 2),
             "room_to_uc_pct": room_to_uc_pct,
+            "ba_ok": ba_ok,
         })
 
-    stage1.sort(key=lambda x: (min(x["bid_ask_ratio"], 10.0) * x["live_turnover_cr"]), reverse=True)
-    finalists = stage1[:25]
+    # S1's own finalists are unchanged (top 25 of the stocks that pass bid/ask); the no-bid/ask variant adds the top 25 that fail it
+    rank = lambda x: (min(x["bid_ask_ratio"], 10.0) * x["live_turnover_cr"])
+    finalists = (sorted([x for x in stage1 if x["ba_ok"]], key=rank, reverse=True)[:25]
+                 + sorted([x for x in stage1 if not x["ba_ok"]], key=rank, reverse=True)[:25])
 
-    qualified, evaluated = [], []
+    qualified, qualified_nb, evaluated = [], [], []
     for cand in finalists:
         sym, ikey = cand["symbol"], cand["instrument_key"]
         if sym not in hist_cache:
@@ -557,36 +578,34 @@ def evaluate_s1_snapshot(
             "c1_c2_1m": v1m["c1_c2_1m"],
             "c2_to_c1_1m_x": v1m["c2_to_c1_1m_x"],
             "s1_score": s1_score,
-            "block_reason": "; ".join(reasons),
+            "req_vol_ratio": req_vol,
+            "block_reason": "; ".join(reasons + ([] if cand["ba_ok"] else [f"bid/ask={cand['bid_ask_ratio']}<{MIN_BID_ASK_RATIO}"])),
+            "pass_s1": (not reasons) and cand["ba_ok"],
+            "pass_s1_no_bidask": not reasons,
         }
         evaluated.append(enriched)
         if not reasons:
-            qualified.append(enriched)
+            qualified_nb.append(enriched)
+            if cand["ba_ok"]:
+                qualified.append(enriched)
 
-    qualified.sort(key=lambda x: (x["s1_score"], x["live_turnover_cr"]), reverse=True)
-    evaluated.sort(key=lambda x: (x["s1_score"], x["live_turnover_cr"]), reverse=True)
-    return qualified, evaluated
+    order = lambda x: (x["s1_score"], x["live_turnover_cr"])
+    qualified.sort(key=order, reverse=True)
+    qualified_nb.sort(key=order, reverse=True)
+    evaluated.sort(key=order, reverse=True)
+    return qualified, evaluated, qualified_nb
 
 
-def _fire_s1_alert(pick: dict, now: datetime) -> dict:
+def _fire_s1_alert(pick: dict, now: datetime, variant: str = "S1", send: bool = True) -> dict:
+    """Telegram gets only 'BUY <SYMBOL> for UC — S1' (or 'S1 no-BA'). Every detail goes to the alerts log."""
     today_str = now.strftime("%Y-%m-%d")
     time_str = now.strftime("%H:%M:%S")
     apx = pick["ltp"]
-    t5 = round(apx * (1 + TARGET_MILESTONE_PCT / 100.0), 2)
-    sl = round(apx * (1 + STOP_INVALIDATION_PCT / 100.0), 2)
-
-    msg = (
-        f"🏆 *[S1] UPSTOX DIRECT UC PICK ({now.strftime('%I:%M:%S %p IST')})*\n"
-        f"*{pick['symbol']}* — Live *₹{apx}* (*+{pick['gain_pct']}%*) | 1m Vol: *{pick['c1_c2_1m']} ({pick['c2_to_c1_1m_x']}x)*\n"
-        f"• Vol Ratio: *{pick['vol_ratio']}x* 20D avg | Live Money: *₹{pick['live_turnover_cr']} Cr* (Avg ₹{pick['avg20d_cr']} Cr/day)\n"
-        f"• ATP: ₹{pick['atp']} ({pick['ltp_vs_atp_pct']:+.2f}%) | Bid/Ask: *{pick['bid_ask_ratio']}x* (Depth: {pick['bid_depth_vs_20d']}x 20D)\n"
-        f"• UC Limit: ₹{pick['uc_limit']} (Room: *{pick['room_to_uc_pct']}%*) | CLV: {pick['clv']}\n"
-        f"• +5% Target: *₹{t5}* | -2.5% Stop: *₹{sl}*"
-    )
-    send_telegram(msg)
+    if send:
+        send_telegram(f"BUY {pick['symbol']} for UC — {S1_LABEL[variant]}")
 
     append_csv_rows(ALERTS_LOG_CSV, S1_ALERTS_HEADERS, [{
-        "date": today_str, "time_ist": time_str, "strategy": "S1_DIRECT_V81",
+        "date": today_str, "time_ist": time_str, "strategy": S1_STRATEGIES[variant],
         "symbol": pick["symbol"], "prev_close": pick["prev_close"], "day_open": pick["day_open"],
         "open_gap_pct": pick["open_gap_pct"], "alert_price": apx, "day_high_at_alert": pick["day_high"],
         "gain_pct": pick["gain_pct"], "vol_ratio": pick["vol_ratio"], "live_turnover_cr": pick["live_turnover_cr"],
@@ -596,11 +615,12 @@ def _fire_s1_alert(pick: dict, now: datetime) -> dict:
         "room_to_uc_pct": pick["room_to_uc_pct"], "ret_5d_pct": pick["ret_5d_pct"],
         "c1_c2_1m": pick["c1_c2_1m"], "c2_to_c1_1m_x": pick["c2_to_c1_1m_x"],
         "s1_score": pick["s1_score"], "eod_high": "", "eod_close": "",
-        "max_gain_from_alert_pct": "", "close_pnl_from_alert_pct": "", "status": "PENDING_EOD",
+        "max_gain_from_alert_pct": "", "close_pnl_from_alert_pct": "",
+        "status": "PENDING_EOD",
     }])
 
     return {
-        **pick, "alerted_today": True, "alert_price": apx,
+        **pick, "alerted_today": True, "alert_price": apx, "variant": variant,
         "alert_time": now.strftime("%Y-%m-%d %H:%M:%S"),
         "post_high": apx, "post_low": apx,
         "hit_5pct_notified": False, "hit_uc_notified": False, "stop_notified": False,
@@ -608,6 +628,7 @@ def _fire_s1_alert(pick: dict, now: datetime) -> dict:
 
 
 def track_s1_alert_loop(state: dict):
+    """Silent tracker (no Telegram): records the highest/lowest price after each alert and when +5%, UC or -2.5% happened."""
     alerted = [s for s in state.get("stocks", []) if s.get("alerted_today")]
     if not alerted:
         return
@@ -626,35 +647,43 @@ def track_s1_alert_loop(state: dict):
                 ltp = q["price"]
                 entry_px = float(s["alert_price"])
                 live_pct = round(((ltp - entry_px) / entry_px) * 100.0, 2)
+                s["post_high"] = max(float(s.get("post_high") or ltp), ltp)
+                s["post_low"] = min(float(s.get("post_low") or ltp), ltp)
                 uc_lim = float(q.get("uc_limit") or s.get("uc_limit") or 0.0)
+                stamp = now.strftime("%H:%M:%S")
                 if not s.get("hit_uc_notified") and uc_lim > 0 and ltp >= uc_lim * 0.998:
-                    s["hit_uc_notified"] = s["hit_5pct_notified"] = changed = True
-                    send_telegram(f"🚀 *[S1] UPPER CIRCUIT HIT ({now.strftime('%I:%M %p IST')})*\n• *{s['symbol']}* locked at ₹{ltp} (Entry ₹{entry_px}) | *+{live_pct}%*")
-                elif not s.get("hit_5pct_notified") and live_pct >= TARGET_MILESTONE_PCT:
+                    s["hit_uc_notified"] = changed = True
+                    s["hit_uc_time"] = stamp
+                if not s.get("hit_5pct_notified") and live_pct >= TARGET_MILESTONE_PCT:
                     s["hit_5pct_notified"] = changed = True
-                    send_telegram(f"🎯 *[S1] TARGET HIT (+5%) ({now.strftime('%I:%M %p IST')})*\n• *{s['symbol']}* — Live ₹{ltp} (Entry ₹{entry_px}) | *+{live_pct}%*")
-                elif not s.get("stop_notified") and live_pct <= STOP_INVALIDATION_PCT:
+                    s["hit_5pct_time"] = stamp
+                if not s.get("stop_notified") and live_pct <= STOP_INVALIDATION_PCT:
                     s["stop_notified"] = changed = True
-                    send_telegram(f"⚠️ *[S1] STOP LOSS HIT (-2.5%) ({now.strftime('%I:%M %p IST')})*\n• *{s['symbol']}* — Live ₹{ltp} (Entry ₹{entry_px}) | *{live_pct}%*")
+                    s["stop_time"] = stamp
             if changed:
                 save_state(state)
                 git_sync_records(f"S1 tracker update {now.strftime('%H:%M IST')}")
         except Exception as e:
             print(f"[S1] Tracker warning: {e}", flush=True)
         time.sleep(TRACK_POLL_INTERVAL_SEC)
+    save_state(state)
+    git_sync_records(f"S1 tracker end {now_ist().strftime('%H:%M IST')}")
 
 
 def run_s1_live_session():
     now = now_ist()
     today_str = now.strftime("%Y-%m-%d")
     existing = load_today_state()
-    if existing and existing.get("alerts_sent", 0) >= MAX_ALERTS_PER_DAY:
+    if existing and existing.get("scan_done"):
+        print(f"[S1 {now.strftime('%H:%M:%S')}] Today's 9:17-9:30 scan is already done; not scanning again.", flush=True)
         track_s1_alert_loop(existing)
         return
 
     hard_cutoff = now.replace(hour=HARD_CUTOFF_HOUR, minute=HARD_CUTOFF_MINUTE, second=0, microsecond=0)
     if now >= hard_cutoff:
-        print(f"[S1 {now.strftime('%H:%M:%S')}] Past 09:32 IST cutoff with 0 S1 alerts. Skipping stale scan.", flush=True)
+        print(f"[S1 {now.strftime('%H:%M:%S')}] Past 09:32 IST cutoff. Skipping stale scan.", flush=True)
+        if existing:
+            track_s1_alert_loop(existing)
         return
 
     universe = load_mid_smallcap_universe()
@@ -665,6 +694,9 @@ def run_s1_live_session():
     hist_cache: dict[str, dict | None] = {}
     vol1m_cache: dict[str, dict] = {}
     latest_evaluated: list[dict] = []
+    state = existing or {"date": today_str, "alerts_sent": 0, "nb_alerts_sent": 0, "stocks": []}
+    state.setdefault("nb_alerts_sent", 0)
+    alerted = {(s.get("variant", "S1"), s["symbol"]): s for s in state.get("stocks", []) if s.get("alerted_today")}
     scan_num = 0
 
     while True:
@@ -674,47 +706,86 @@ def run_s1_live_session():
         scan_num += 1
         t0 = time.time()
         quotes = fetch_upstox_quotes_batch(all_keys)
-        hits, evaluated = evaluate_s1_snapshot(universe, quotes, loop_now, hist_cache, vol1m_cache)
+        hits, evaluated, hits_nb = evaluate_s1_snapshot(universe, quotes, loop_now, hist_cache, vol1m_cache)
         if evaluated:
             latest_evaluated = evaluated
-        print(f"[S1 {loop_now.strftime('%H:%M:%S')}] Scan #{scan_num}: finalists={len(evaluated)} | QUALIFIED={len(hits)}", flush=True)
+            append_csv_rows(SCANS_LOG_CSV, S1_SCANS_HEADERS, [
+                {**r, "date": today_str, "scan_time_ist": loop_now.strftime("%H:%M:%S"), "scan_num": scan_num} for r in evaluated])
+        print(f"[S1 {loop_now.strftime('%H:%M:%S')}] Scan #{scan_num}: finalists={len(evaluated)} | S1={len(hits)} | S1 no-BA={len(hits_nb)}", flush=True)
 
-        if hits:
-            top_pick = hits[0]
-            alerted_stock = _fire_s1_alert(top_pick, loop_now)
-            state = {
-                "date": today_str, "captured_at": loop_now.strftime("%H:%M:%S"), "alerts_sent": 1,
-                "stocks": [alerted_stock] + [{**r, "alerted_today": False, "alert_price": 0.0} for r in evaluated[:19] if r["symbol"] != top_pick["symbol"]],
-            }
+        fired = False
+        if state["alerts_sent"] < MAX_ALERTS_PER_DAY and hits:
+            st = _fire_s1_alert(hits[0], loop_now, "S1")
+            alerted[("S1", st["symbol"])] = st
+            state["alerts_sent"] += 1
+            fired = True
+        # no-BA alert = best stock that passes every S1 rule except bid/ask, and that S1 itself has not sent
+        s1_syms = {k[1] for k in alerted if k[0] == "S1"}
+        nb_pool = [x for x in hits_nb if x["symbol"] not in s1_syms]
+        if state["nb_alerts_sent"] < MAX_ALERTS_PER_DAY and nb_pool:
+            st = _fire_s1_alert(nb_pool[0], loop_now, "S1NB")
+            alerted[("S1NB", st["symbol"])] = st
+            state["nb_alerts_sent"] += 1
+            fired = True
+        if fired:
+            state["stocks"] = list(alerted.values())
             save_state(state)
-            git_sync_records(f"S1 v8.1 Pick {top_pick['symbol']} ({today_str})")
-            track_s1_alert_loop(state)
-            return
-
+            git_sync_records(f"S1 alert ({today_str}): " + ", ".join(f"{k[0]} {k[1]}" for k in alerted))
+        if state["alerts_sent"] >= MAX_ALERTS_PER_DAY and state["nb_alerts_sent"] >= MAX_ALERTS_PER_DAY:
+            break
         if now_ist() >= scan_deadline:
             break
         time.sleep(max(4.0, SCAN_POLL_INTERVAL_SEC - (time.time() - t0)))
 
     end_now = now_ist()
-    state = {"date": today_str, "captured_at": end_now.strftime("%H:%M:%S"), "alerts_sent": 0, "stocks": [{**r, "alerted_today": False, "alert_price": 0.0} for r in latest_evaluated[:20]]}
+    alerted_syms = {k[1] for k in alerted}
+    state.update({
+        "date": today_str, "captured_at": end_now.strftime("%H:%M:%S"), "scan_done": True, "scans": scan_num,
+        "stocks": list(alerted.values()) + [{**r, "alerted_today": False, "alert_price": 0.0}
+                                            for r in latest_evaluated if r["symbol"] not in alerted_syms][:20],
+    })
     save_state(state)
-    send_telegram(f"ℹ️ *[S1] 9:17–9:30 SCAN COMPLETE ({today_str})*\n0 stocks passed S1 + 1-min (C2 Vol > C1 Vol) today.")
-    git_sync_records(f"S1 v8.1 scan complete ({today_str}, 0 alerts)")
+    git_sync_records(f"S1 scan complete ({today_str}, S1 {state['alerts_sent']} / no-BA {state['nb_alerts_sent']} alerts)")
+    track_s1_alert_loop(state)
 
 
 def run_s1_audit():
     now = now_ist()
     today_str = now.strftime("%Y-%m-%d")
-    state = load_today_state()
-    if not state or not state.get("stocks"):
-        return
-    if os.path.exists(AUDIT_LOG_CSV):
-        with open(AUDIT_LOG_CSV, "r", encoding="utf-8") as f:
-            if any(line.startswith(today_str + ",") for line in f):
-                print(f"[S1] EOD audit for {today_str} already saved. Skipping duplicate run.", flush=True)
-                return
-    stocks = state["stocks"]
-    quotes = fetch_upstox_quotes_batch([s["instrument_key"] for s in stocks if s.get("instrument_key")])
+    state = load_today_state() or {}
+    if os.path.exists(AUDIT_LOG_CSV) or os.path.exists(OUTCOMES_CSV):
+        for path in (AUDIT_LOG_CSV, OUTCOMES_CSV):
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8") as f:
+                    if any(line.startswith(today_str + ",") for line in f):
+                        print(f"[S1] EOD audit for {today_str} already saved. Skipping duplicate run.", flush=True)
+                        return
+
+    # every stock S1 looked at today, from the scan log
+    seen: dict[str, dict] = {}
+    if os.path.exists(SCANS_LOG_CSV):
+        with open(SCANS_LOG_CSV, "r", newline="", encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                if r.get("date") != today_str:
+                    continue
+                d = seen.setdefault(r["symbol"], {"first": r, "n": 0, "s1": False, "nb": False, "last": r})
+                d["n"] += 1
+                d["s1"] |= r.get("pass_s1") == "True"
+                d["nb"] |= r.get("pass_s1_no_bidask") == "True"
+                d["last"] = r
+    stocks = state.get("stocks", [])
+    keys = {s["symbol"]: s["instrument_key"] for s in stocks if s.get("instrument_key")}
+    for sym in seen:
+        keys.setdefault(sym, None)
+    if any(v is None for v in keys.values()):
+        uni = load_mid_smallcap_universe()
+        keys = {k: (v or uni.get(k, {}).get("instrument_key")) for k, v in keys.items()}
+    quotes = fetch_upstox_quotes_batch([v for v in keys.values() if v])
+    alerted_by: dict[str, list[str]] = {}
+    for s in stocks:
+        if s.get("alerted_today"):
+            alerted_by.setdefault(s["symbol"], []).append(S1_LABEL.get(s.get("variant", "S1"), "S1"))
+
     audit_rows = []
     for meta in stocks:
         q = quotes.get(meta["symbol"])
@@ -730,9 +801,31 @@ def run_s1_audit():
             "c2_to_c1_1m_x": meta.get("c2_to_c1_1m_x", ""), "day_high": dh, "day_close": dc,
             "gain_from_capture_to_high_pct": round(((dh - cpx) / cpx) * 100.0, 2) if cpx > 0 else 0.0,
             "gain_from_capture_to_close_pct": round(((dc - cpx) / cpx) * 100.0, 2) if cpx > 0 else 0.0,
-            "alerted": bool(meta.get("alerted_today")),
+            "alerted": "+".join(alerted_by.get(meta["symbol"], [])) if meta.get("alerted_today") else "",
         })
     append_csv_rows(AUDIT_LOG_CSV, S1_AUDIT_HEADERS, audit_rows)
+
+    out_rows = []
+    for sym, d in seen.items():
+        q = quotes.get(sym)
+        if not q or q["price"] <= 0:
+            continue
+        f0 = d["first"]
+        fpx = float(f0.get("ltp") or 0) or 0.0
+        prev = float(f0.get("prev_close") or 0) or 0.0
+        uc = float(q.get("uc_limit") or f0.get("uc_limit") or 0)
+        dh, dl, dc = float(q["high"]), float(q.get("low") or 0), float(q["price"])
+        out_rows.append({
+            "date": today_str, "symbol": sym, "first_seen_time": f0.get("scan_time_ist"), "first_seen_price": fpx,
+            "first_seen_gain_pct": f0.get("gain_pct"), "times_seen": d["n"], "ever_pass_s1": d["s1"],
+            "ever_pass_s1_no_bidask": d["nb"], "alerted_by": "+".join(alerted_by.get(sym, [])),
+            "last_block_reason": d["last"].get("block_reason", ""), "prev_close": prev, "uc_limit": uc,
+            "day_high": dh, "day_low": dl, "day_close": dc, "hit_uc": bool(uc > 0 and dh >= uc * 0.998),
+            "max_gain_from_first_seen_pct": round((dh / fpx - 1) * 100, 2) if fpx else "",
+            "close_vs_first_seen_pct": round((dc / fpx - 1) * 100, 2) if fpx else "",
+            "day_high_vs_prev_close_pct": round((dh / prev - 1) * 100, 2) if prev else "",
+        })
+    append_csv_rows(OUTCOMES_CSV, S1_OUTCOME_HEADERS, out_rows)
     git_sync_records(f"S1 EOD Audit {today_str}")
 
 
