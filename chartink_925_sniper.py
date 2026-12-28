@@ -708,6 +708,11 @@ def run_s1_audit():
     state = load_today_state()
     if not state or not state.get("stocks"):
         return
+    if os.path.exists(AUDIT_LOG_CSV):
+        with open(AUDIT_LOG_CSV, "r", encoding="utf-8") as f:
+            if any(line.startswith(today_str + ",") for line in f):
+                print(f"[S1] EOD audit for {today_str} already saved. Skipping duplicate run.", flush=True)
+                return
     stocks = state["stocks"]
     quotes = fetch_upstox_quotes_batch([s["instrument_key"] for s in stocks if s.get("instrument_key")])
     audit_rows = []
